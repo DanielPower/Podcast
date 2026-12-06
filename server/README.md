@@ -17,7 +17,7 @@ are the ones `llama-swap/config.yaml` keeps loaded: `qwen4-35b-a3b` for chat and
 ```yaml
 services:
     podcast-server:
-        image: ghcr.io/danielpower/podcast-server:latest
+        image: ghcr.io/danielpower/podcast-server:main
         container_name: podcast-server
         restart: unless-stopped
         environment:
@@ -29,7 +29,7 @@ services:
             - ./data:/data
         labels:
             - "traefik.enable=true"
-            - "traefik.http.routers.podcast-server.rule=Host(`podcast.example.com`)"
+            - "traefik.http.routers.podcast-server.rule=Host(`podcast.danielpower.ca`)"
             - "traefik.http.routers.podcast-server.entrypoints=websecure"
             - "traefik.http.routers.podcast-server.tls.certresolver=cloudflare"
             - "traefik.http.services.podcast-server.loadbalancer.server.port=8080"
