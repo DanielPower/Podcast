@@ -8,6 +8,7 @@ import type { Config } from './config.ts';
 import { now, type Db } from './db.ts';
 import { log } from './log.ts';
 import { probe } from './media.ts';
+import { downloads } from './progress.ts';
 
 const MAX_ATTEMPTS = 4;
 
@@ -21,7 +22,7 @@ interface Job {
 /** Takes the next episode waiting for download and marks it in progress, or returns undefined. */
 export function claimDownload(db: Db): Promise<Job | undefined> {
   return db.get<Job>(`
-    UPDATE episodes SET audio_status = 'downloading'
+    UPDATE episodes SET audio_status = 'downloading', download_started_at = ?
     WHERE id = (
       SELECT id FROM episodes
       WHERE audio_status = 'pending' AND next_attempt_at <= ?
@@ -29,7 +30,7 @@ export function claimDownload(db: Db): Promise<Job | undefined> {
       FOR UPDATE SKIP LOCKED
     )
     RETURNING id, feed_id AS "feedId", enclosure_url AS url, audio_attempts AS attempts
-  `, now());
+  `, now(), now());
 }
 
 const EXTENSIONS: Record<string, string> = {
@@ -51,10 +52,14 @@ export async function downloadEpisode(db: Db, config: Config, job: Job): Promise
     if (!response.ok || !response.body) throw new Error(`Audio returned HTTP ${response.status}`);
     const type = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? 'audio/mpeg';
     const extension = EXTENSIONS[type] ?? (/\.(mp3|m4a|aac|ogg|opus|wav|flac)(\?|$)/i.exec(job.url)?.[1]?.toLowerCase() ?? 'mp3');
+    const total = Number(response.headers.get('content-length')) || null;
+    const progress = { bytes: 0, total };
+    downloads.set(job.id, progress);
     const hash = createHash('sha256');
     const hasher = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
         hash.update(chunk);
+        progress.bytes += chunk.length;
         callback(null, chunk);
       },
     });
@@ -77,6 +82,8 @@ export async function downloadEpisode(db: Db, config: Config, job: Job): Promise
     await db.run('UPDATE episodes SET audio_status = ?, audio_error = ?, audio_attempts = ?, next_attempt_at = ? WHERE id = ?',
       failed ? 'failed' : 'pending', message, attempts, now() + backoff(attempts), job.id);
     log.warn('download', `Episode ${job.id} attempt ${attempts} failed: ${message}`);
+  } finally {
+    downloads.delete(job.id);
   }
 }
 

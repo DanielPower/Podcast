@@ -32,6 +32,14 @@ one request (about 15k tokens an hour); only episodes over 4 hours are split.
 | `POLL_MINUTES` | 30 | How often followed feeds are checked |
 | `AUDIO_RETENTION_DAYS` | 30 | Audio not downloaded by anyone for this long is deleted |
 | `DOWNLOAD_CONCURRENCY`, `ANALYSIS_CONCURRENCY` | 2, 1 | Parallel downloads and analyses |
+| `STATUS_PORT` | 8081 | Port of the status pages; `0` turns them off |
+
+## Status pages
+
+The status pages are on their own port (`STATUS_PORT`, 8081). They have no login, so only route that
+port from your home network. The overview shows what's running, waiting, finished and failed, the
+models' health and every feed. Each feed's page lists its episodes, with Try again for failures and
+Process for older episodes nobody has asked for.
 
 ## Admin
 

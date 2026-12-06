@@ -11,6 +11,6 @@ ENV NODE_ENV=production \
     PORT=8080
 RUN mkdir -p /data && chown node:node /data
 VOLUME /data
-EXPOSE 8080
+EXPOSE 8080 8081
 USER node
 CMD ["node", "src/main.ts"]
