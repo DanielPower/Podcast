@@ -51,8 +51,8 @@ docker exec podcast-server node src/admin.ts user:create daniel   # prints the A
 The app's builds get the public URL from the `SPONSOR_SERVER_URL` Actions variable; the token is
 entered in the app's Settings.
 
-Sampling (temperature and so on) is left to llama-swap's model settings. Each request sends up to an
-hour of transcript (about 15k tokens).
+Sampling (temperature and so on) is left to llama-swap's model settings. Each episode goes to the model in
+one request (about 15k tokens an hour); only episodes over 4 hours are split.
 
 | Variable | Default | |
 | --- | --- | --- |

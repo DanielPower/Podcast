@@ -11,10 +11,12 @@ export interface DetectedAd {
 /** Bump when the prompt or parsing changes, so older results can be told apart and re-run. */
 export const PROMPT_VERSION = 2;
 
-// Long windows give the model the whole ad break and what's around it. An hour of transcript is
-// roughly 15k tokens, well within the context of the models this runs against.
-const WINDOW_MS = 60 * 60_000;
-const WINDOW_OVERLAP_MS = 3 * 60_000;
+// Almost every episode goes in one request, so the model sees the whole show: an ad is easier to
+// spot against the rest of it. An hour of transcript is roughly 15k tokens, so 4 hours (~60k) stays
+// inside one llama-server slot even when its context is split between parallel requests. Only
+// longer episodes are split.
+const WINDOW_MS = 4 * 60 * 60_000;
+const WINDOW_OVERLAP_MS = 5 * 60_000;
 
 const SYSTEM_PROMPT = `You find advertising in podcast transcripts.
 
