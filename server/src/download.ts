@@ -19,15 +19,17 @@ interface Job {
 }
 
 /** Takes the next episode waiting for download and marks it in progress, or returns undefined. */
-export function claimDownload(db: Db): Job | undefined {
-  const job = db.prepare(`
-    SELECT id, feed_id AS feedId, enclosure_url AS url, audio_attempts AS attempts FROM episodes
-    WHERE audio_status = 'pending' AND next_attempt_at <= ?
-    ORDER BY priority DESC, published_at DESC LIMIT 1
-  `).get(now()) as Job | undefined;
-  if (!job) return undefined;
-  db.prepare(`UPDATE episodes SET audio_status = 'downloading' WHERE id = ?`).run(job.id);
-  return job;
+export function claimDownload(db: Db): Promise<Job | undefined> {
+  return db.get<Job>(`
+    UPDATE episodes SET audio_status = 'downloading'
+    WHERE id = (
+      SELECT id FROM episodes
+      WHERE audio_status = 'pending' AND next_attempt_at <= ?
+      ORDER BY priority DESC, published_at DESC NULLS LAST LIMIT 1
+      FOR UPDATE SKIP LOCKED
+    )
+    RETURNING id, feed_id AS "feedId", enclosure_url AS url, audio_attempts AS attempts
+  `, now());
 }
 
 const EXTENSIONS: Record<string, string> = {
@@ -61,19 +63,19 @@ export async function downloadEpisode(db: Db, config: Config, job: Job): Promise
     await rename(temp, path);
     const { size } = await stat(path);
     const { durationMs } = await probe(path);
-    db.prepare(`
+    await db.run(`
       UPDATE episodes SET audio_status = 'ready', audio_path = ?, audio_bytes = ?, audio_sha256 = ?, audio_type = ?,
         duration_ms = ?, audio_error = NULL, analysis_status = 'pending', analysis_attempts = 0, next_attempt_at = 0
       WHERE id = ?
-    `).run(path, size, hash.digest('hex'), type.startsWith('audio/') ? type : 'audio/mpeg', durationMs, job.id);
+    `, path, size, hash.digest('hex'), type.startsWith('audio/') ? type : 'audio/mpeg', durationMs, job.id);
     log.info('download', `Episode ${job.id}: ${(size / 1_048_576).toFixed(1)} MB`);
   } catch (error) {
     await rm(temp, { force: true });
     const attempts = job.attempts + 1;
     const message = error instanceof Error ? error.message : String(error);
     const failed = attempts >= MAX_ATTEMPTS;
-    db.prepare(`UPDATE episodes SET audio_status = ?, audio_error = ?, audio_attempts = ?, next_attempt_at = ? WHERE id = ?`)
-      .run(failed ? 'failed' : 'pending', message, attempts, now() + backoff(attempts), job.id);
+    await db.run('UPDATE episodes SET audio_status = ?, audio_error = ?, audio_attempts = ?, next_attempt_at = ? WHERE id = ?',
+      failed ? 'failed' : 'pending', message, attempts, now() + backoff(attempts), job.id);
     log.warn('download', `Episode ${job.id} attempt ${attempts} failed: ${message}`);
   }
 }

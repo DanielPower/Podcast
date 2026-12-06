@@ -15,10 +15,12 @@
   "dependencies": {
     "@hono/node-server": "^2.1.11",
     "fast-xml-parser": "^5.12.1",
-    "hono": "^4.13.23"
+    "hono": "^4.13.23",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
     "typescript": "^7.0.2"
   }
 }

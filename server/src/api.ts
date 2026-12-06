@@ -31,16 +31,16 @@ export function createApi({ db, config, refresh }: ApiDeps): Hono<Env> {
   app.use('/v1/*', async (c, next) => {
     const header = c.req.header('Authorization') ?? '';
     const match = /^Bearer\s+(\S+)$/i.exec(header);
-    const user = match ? authenticate(db, match[1]!) : undefined;
+    const user = match ? await authenticate(db, match[1]!) : undefined;
     if (!user) return c.json({ error: 'unauthorized' }, 401);
     c.set('user', user);
     await next();
   });
 
-  app.get('/v1/me', (c) => {
+  app.get('/v1/me', async (c) => {
     const user = c.get('user');
-    const row = db.prepare('SELECT COUNT(*) AS count FROM subscriptions WHERE user_id = ?').get(user.id) as { count: number };
-    return c.json({ name: user.name, subscriptions: row.count });
+    const row = await db.get<{ count: number }>('SELECT COUNT(*) AS count FROM subscriptions WHERE user_id = ?', user.id);
+    return c.json({ name: user.name, subscriptions: row!.count });
   });
 
   app.put('/v1/subscriptions', async (c) => {
@@ -57,7 +57,7 @@ export function createApi({ db, config, refresh }: ApiDeps): Hono<Env> {
       }
       urls.push(url);
     }
-    const { feedIds, added } = setSubscriptions(db, c.get('user').id, urls);
+    const { feedIds, added } = await setSubscriptions(db, c.get('user').id, urls);
     return c.json({ subscriptions: feedIds.length, added: added.length });
   });
 
@@ -69,7 +69,7 @@ export function createApi({ db, config, refresh }: ApiDeps): Hono<Env> {
     for (const raw of body.items) {
       const { feedUrl, guid } = (raw ?? {}) as { feedUrl?: unknown; guid?: unknown };
       if (typeof feedUrl !== 'string' || typeof guid !== 'string') return c.json({ error: 'Each item needs feedUrl and guid' }, 400);
-      items.push(findEpisode(db, feedUrl, guid) ?? unknownView(feedUrl, guid));
+      items.push((await findEpisode(db, feedUrl, guid)) ?? unknownView(feedUrl, guid));
     }
     return c.json({ items });
   });
@@ -81,15 +81,15 @@ export function createApi({ db, config, refresh }: ApiDeps): Hono<Env> {
     const { feedUrl, guid } = body as { feedUrl: string; guid: string };
     let feedId: number;
     try {
-      feedId = ensureFeed(db, feedUrl);
+      feedId = await ensureFeed(db, feedUrl);
     } catch {
       return c.json({ error: 'Invalid feed URL' }, 400);
     }
-    let episode = findEpisode(db, feedUrl, guid);
+    let episode = await findEpisode(db, feedUrl, guid);
     if (!episode) {
-      const feed = db.prepare('SELECT last_checked_at AS checked FROM feeds WHERE id = ?').get(feedId) as { checked: number | null };
+      const feed = await db.get<{ checked: number | null }>('SELECT last_checked_at AS checked FROM feeds WHERE id = ?', feedId);
       // Don't refetch a feed more than once a minute however often the app asks.
-      if (feed.checked === null || now() - feed.checked > 60_000) {
+      if (!feed || feed.checked === null || now() - feed.checked > 60_000) {
         try {
           await refreshNow(feedId);
         } catch (error) {
@@ -97,16 +97,17 @@ export function createApi({ db, config, refresh }: ApiDeps): Hono<Env> {
           return c.json({ error: 'The server could not fetch this feed' }, 502);
         }
       }
-      episode = findEpisode(db, feedUrl, guid);
+      episode = await findEpisode(db, feedUrl, guid);
       if (!episode) return c.json(unknownView(feedUrl, guid), 404);
     }
-    markWanted(db, episode.id!, REQUEST_PRIORITY);
-    return c.json(episodeById(db, episode.id!));
+    await markWanted(db, episode.id!, REQUEST_PRIORITY);
+    return c.json(await episodeById(db, episode.id!));
   });
 
-  app.get('/v1/episodes/:id/chapters', (c) => {
+  app.get('/v1/episodes/:id/chapters', async (c) => {
     const id = Number(c.req.param('id'));
-    const row = db.prepare('SELECT version, json FROM chapters WHERE episode_id = ?').get(id) as { version: number; json: string } | undefined;
+    if (!Number.isSafeInteger(id)) return c.json({ error: 'not found' }, 404);
+    const row = await db.get<{ version: number; json: string }>('SELECT version, json FROM chapters WHERE episode_id = ?', id);
     if (!row) return c.json({ error: 'not found' }, 404);
     c.header('ETag', `"${row.version}"`);
     c.header('Content-Type', 'application/json+chapters');
@@ -115,8 +116,9 @@ export function createApi({ db, config, refresh }: ApiDeps): Hono<Env> {
 
   app.get('/v1/episodes/:id/audio', async (c) => {
     const id = Number(c.req.param('id'));
-    const row = db.prepare(`SELECT audio_path AS path, audio_type AS type, audio_sha256 AS sha FROM episodes WHERE id = ? AND audio_status = 'ready'`)
-      .get(id) as { path: string; type: string | null; sha: string } | undefined;
+    if (!Number.isSafeInteger(id)) return c.json({ error: 'not found' }, 404);
+    const row = await db.get<{ path: string; type: string | null; sha: string }>(
+      `SELECT audio_path AS path, audio_type AS type, audio_sha256 AS sha FROM episodes WHERE id = ? AND audio_status = 'ready'`, id);
     if (!row) return c.json({ error: 'not found' }, 404);
     let size: number;
     try {
@@ -124,7 +126,7 @@ export function createApi({ db, config, refresh }: ApiDeps): Hono<Env> {
     } catch {
       return c.json({ error: 'not found' }, 404);
     }
-    touch(db, id);
+    await touch(db, id);
     c.header('Accept-Ranges', 'bytes');
     c.header('ETag', `"${row.sha}"`);
     c.header('Content-Type', row.type ?? 'audio/mpeg');

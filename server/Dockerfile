@@ -7,7 +7,6 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY src ./src
 ENV NODE_ENV=production \
-    DATABASE_PATH=/data/server.db \
     MEDIA_DIR=/data/media \
     PORT=8080
 RUN mkdir -p /data && chown node:node /data
