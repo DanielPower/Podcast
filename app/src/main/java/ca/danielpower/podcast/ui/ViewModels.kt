@@ -287,6 +287,7 @@ class EpisodeViewModel(
                 Log.w("EpisodeViewModel", "Couldn't load chapters", e)
             }
         }
+        viewModelScope.launch { repository.checkSponsorsSoon(episodeId) }
     }
 
     /** Makes sure the episode is queued (and downloading) before the player is asked to play it. */

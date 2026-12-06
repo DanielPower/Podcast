@@ -4,7 +4,6 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.os.Bundle
 import android.os.SystemClock
-import android.util.Log
 import androidx.annotation.OptIn
 import androidx.car.app.connection.CarConnection
 import androidx.core.net.toUri
@@ -30,7 +29,6 @@ import ca.danielpower.podcast.R
 import ca.danielpower.podcast.data.AppSettings
 import ca.danielpower.podcast.data.EpisodeWithPodcast
 import ca.danielpower.podcast.data.PlayQueue
-import ca.danielpower.podcast.data.SponsorStatus
 import ca.danielpower.podcast.data.artworkCandidates
 import ca.danielpower.podcast.repository
 import ca.danielpower.podcast.settings
@@ -140,6 +138,7 @@ class PlaybackService : MediaLibraryService() {
                 if (id != loadedEpisodeId.value) ads = emptyList()
                 loadedEpisodeId.value = id
                 allowedAd = null
+                if (id != null) scope.launch { repository.checkSponsorsSoon(id) }
             }
 
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
@@ -155,7 +154,11 @@ class PlaybackService : MediaLibraryService() {
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (isPlaying) {
-                    currentEpisodeId?.let { id -> scope.launch { repository.markPlaying(id) } }
+                    currentEpisodeId?.let { id ->
+                        scope.launch { repository.markPlaying(id) }
+                        // A good moment to pick up sponsors the server has found since.
+                        scope.launch { repository.checkSponsorsSoon(id) }
+                    }
                     startListening()
                 } else {
                     saveCurrentPosition()
@@ -205,20 +208,6 @@ class PlaybackService : MediaLibraryService() {
             while (true) {
                 delay(250)
                 if (player.isPlaying && ads.isNotEmpty() && settings.current.skipSponsors) skipSponsorIfIn()
-            }
-        }
-        // While the loaded episode's sponsor check is still running on the server, ask every minute
-        // rather than waiting for the background check, so its sponsors apply soon after they're found.
-        scope.launch {
-            while (true) {
-                delay(60_000)
-                val id = loadedEpisodeId.value ?: continue
-                if (repository.getEpisodeEntity(id)?.sponsorStatus != SponsorStatus.CHECKING) continue
-                try {
-                    repository.checkSponsors()
-                } catch (e: Exception) {
-                    Log.w("PlaybackService", "Sponsor check failed", e)
-                }
             }
         }
         scope.launch {
