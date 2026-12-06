@@ -62,6 +62,8 @@ import ca.danielpower.podcast.data.DownloadProgress
 import ca.danielpower.podcast.data.DownloadState
 import ca.danielpower.podcast.data.Episode
 import ca.danielpower.podcast.data.EpisodeWithPodcast
+import ca.danielpower.podcast.data.Podcast
+import kotlinx.coroutines.flow.Flow
 import ca.danielpower.podcast.playback.PlayerUiState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -71,6 +73,11 @@ import sh.calvin.reorderable.rememberReorderableLazyListState
 @Composable
 fun QueueScreen(
     queue: List<EpisodeWithPodcast>?,
+    /** The podcast being binged, in which case [queue] is its episodes in order. */
+    binge: Podcast?,
+    onExitBinge: () -> Unit,
+    /** Shown in the snackbar as they come, such as a binge having ended. */
+    messages: Flow<String>,
     /** How far each podcast catching up has got, by the episode it's up to. */
     catchUps: Map<Long, CatchUpProgress>,
     downloadProgress: Map<Long, DownloadProgress.Bytes>,
@@ -88,6 +95,14 @@ fun QueueScreen(
 ) {
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    LaunchedEffect(messages) {
+        messages.collect { message ->
+            launch {
+                snackbar.currentSnackbarData?.dismiss()
+                snackbar.showSnackbar(message)
+            }
+        }
+    }
     // A swipe is instant, so it can be taken back for a few seconds.
     val dismiss = { dismissed: Dismissed ->
         onDismiss(dismissed.episodeId)
@@ -104,7 +119,7 @@ fun QueueScreen(
     }
     Column(Modifier.fillMaxSize()) {
         ScreenHeader("Queue", Icons.AutoMirrored.Filled.QueueMusic) {
-            if (!queue.isNullOrEmpty()) {
+            if (!queue.isNullOrEmpty() && binge == null) {
                 Text(
                     queueSummary(queue),
                     style = MaterialTheme.typography.bodySmall,
@@ -118,11 +133,26 @@ fun QueueScreen(
                 Icon(Icons.Outlined.Settings, contentDescription = "Settings")
             }
         }
+        if (binge != null) {
+            BingeBanner(
+                binge,
+                catchUps[binge.catchUpEpisodeId],
+                onExit = onExitBinge,
+                modifier = Modifier.padding(start = SideMargin, end = SideMargin, top = 4.dp, bottom = 4.dp),
+            )
+        }
         Box(Modifier.weight(1f)) {
             when {
                 queue == null -> Unit
                 queue.isEmpty() -> EmptyMessage(
                     "Your queue is empty.\nNew episodes from your podcasts are added here once they've downloaded.",
+                )
+                // A binge can run to hundreds of episodes: the next few are listed, and the rest counted.
+                binge != null -> QueueList(
+                    queue.take(BINGE_SHOWN), catchUps, downloadProgress, playerState, playingChapters, waitingForWifi,
+                    onOpen, onReorder, onSwitchTo, dismiss, onRetryDownload,
+                    bingeing = true,
+                    more = queue.drop(BINGE_SHOWN),
                 )
                 else -> QueueList(
                     queue, catchUps, downloadProgress, playerState, playingChapters, waitingForWifi,
@@ -135,7 +165,10 @@ fun QueueScreen(
 }
 
 /** An episode swiped out of the queue, with what's needed to put it back. */
-data class Dismissed(val episodeId: Long, val title: String, val queuePosition: Long, val wasPlaying: Boolean)
+data class Dismissed(val episodeId: Long, val title: String, val queuePosition: Long?, val wasPlaying: Boolean)
+
+/** How many of a binge's episodes the queue page lists: the one playing and the next two. */
+private const val BINGE_SHOWN = 3
 
 private fun queueSummary(queue: List<EpisodeWithPodcast>): String {
     val count = if (queue.size == 1) "1 episode" else "${queue.size} episodes"
@@ -159,6 +192,10 @@ private fun QueueList(
     onSwitchTo: (Long) -> Unit,
     onDismiss: (Dismissed) -> Unit,
     onRetryDownload: (Long) -> Unit,
+    /** A binge plays in order, so its rows can't be dragged, and swiping one skips it. */
+    bingeing: Boolean = false,
+    /** A binge's episodes after those listed. */
+    more: List<EpisodeWithPodcast> = emptyList(),
 ) {
     // A local copy that follows the drag; written back to the database when the drag ends.
     var items by remember { mutableStateOf(queue) }
@@ -208,13 +245,14 @@ private fun QueueList(
             item(key = item.episode.id) {
                 ReorderableItem(reorderState, key = item.episode.id) { isDragging ->
                     DismissibleRow(
+                        label = if (bingeing) "Skip" else "Remove",
                         onDismiss = {
                             items = items.filter { it.episode.id != item.episode.id }
                             onDismiss(
                                 Dismissed(
                                     episodeId = item.episode.id,
                                     title = item.episode.title,
-                                    queuePosition = item.episode.queuePosition ?: 0,
+                                    queuePosition = item.episode.queuePosition,
                                     wasPlaying = item.episode.id == playingId,
                                 ),
                             )
@@ -237,6 +275,10 @@ private fun QueueList(
                                     }
                                 },
                                 handle = {
+                                    if (bingeing) {
+                                        Spacer(Modifier.width(12.dp))
+                                        return@QueueRow
+                                    }
                                     IconButton(
                                         onClick = {},
                                         modifier = Modifier.draggableHandle(
@@ -271,6 +313,33 @@ private fun QueueList(
                 }
             }
         }
+        if (more.isNotEmpty()) {
+            item(key = "binge-more") { BingeMore(more) }
+        }
+    }
+}
+
+/** The rest of a binge, after the episodes listed. */
+@Composable
+private fun BingeMore(more: List<EpisodeWithPodcast>) {
+    val remaining = more.sumOf { item -> ((item.episode.durationMs ?: 0) - item.episode.positionMs).coerceAtLeast(0) }
+    Column {
+        HorizontalDivider(Modifier.padding(horizontal = SideMargin), color = MaterialTheme.colorScheme.outlineVariant)
+        Row(Modifier.fillMaxWidth().padding(horizontal = SideMargin, vertical = 14.dp)) {
+            Text(
+                if (more.size == 1) "1 more episode" else "${more.size} more episodes, oldest first",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            if (remaining > 0) {
+                Text(
+                    formatMinutes(remaining),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 
@@ -289,7 +358,7 @@ private fun QueueLabel(text: String) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun DismissibleRow(onDismiss: () -> Unit, content: @Composable () -> Unit) {
+private fun DismissibleRow(label: String, onDismiss: () -> Unit, content: @Composable () -> Unit) {
     val state = rememberSwipeToDismissBoxState()
     LaunchedEffect(state.currentValue) {
         if (state.currentValue == SwipeToDismissBoxValue.StartToEnd) onDismiss()
@@ -312,7 +381,7 @@ private fun DismissibleRow(onDismiss: () -> Unit, content: @Composable () -> Uni
                     tint = MaterialTheme.colorScheme.error,
                 )
                 Spacer(Modifier.width(10.dp))
-                Text("Remove", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.error)
+                Text(label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.error)
             }
         },
     ) {

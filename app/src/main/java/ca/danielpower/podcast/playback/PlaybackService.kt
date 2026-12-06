@@ -28,6 +28,7 @@ import ca.danielpower.podcast.MainActivity
 import ca.danielpower.podcast.R
 import ca.danielpower.podcast.data.AppSettings
 import ca.danielpower.podcast.data.EpisodeWithPodcast
+import ca.danielpower.podcast.data.PlayQueue
 import ca.danielpower.podcast.data.artworkCandidates
 import ca.danielpower.podcast.repository
 import ca.danielpower.podcast.settings
@@ -141,12 +142,18 @@ class PlaybackService : MediaLibraryService() {
         carConnection.type.observeForever(carConnectionObserver)
 
         scope.launch {
-            repository.observeQueue()
+            var bingeId: Long? = null
+            repository.observePlayQueue()
                 // Only react to changes in order or in what is playable, not to download progress.
-                .distinctUntilChangedBy { queue -> queue.map { it.episode.id to it.isPlayable } }
+                .distinctUntilChangedBy { queue -> queue.binge?.id to queue.items.map { it.episode.id to it.isPlayable } }
                 .collect { queue ->
                     syncWithQueue(queue)
-                    session.notifyChildrenChanged(QUEUE_ID, queue.count { it.isPlayable }, null)
+                    session.notifyChildrenChanged(QUEUE_ID, queue.items.count { it.isPlayable }, null)
+                    // The queue's folder is named after the podcast while bingeing.
+                    if (queue.binge?.id != bingeId) {
+                        bingeId = queue.binge?.id
+                        session.notifyChildrenChanged(ROOT_ID, 1, null)
+                    }
                 }
         }
         scope.launch {
@@ -193,9 +200,12 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    private fun syncWithQueue(queue: List<EpisodeWithPodcast>) {
+    private fun syncWithQueue(playQueue: PlayQueue) {
+        val queue = playQueue.items
         val current = currentEpisodeId
-        val next = queue.firstOrNull { it.isPlayable }
+        // A binge plays strictly in order, waiting for the next episode's download rather than
+        // skipping past it.
+        val next = if (playQueue.binge != null) queue.firstOrNull()?.takeIf { it.isPlayable } else queue.firstOrNull { it.isPlayable }
         when {
             // The playing episode is still queued: leave it alone.
             current != null && queue.any { it.episode.id == current } -> Unit
@@ -344,8 +354,11 @@ class PlaybackService : MediaLibraryService() {
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = future {
             val children = when (parentId) {
-                ROOT_ID -> listOf(browsableItem(QUEUE_ID, "Queue"))
-                QUEUE_ID -> repository.getQueue().filter { it.isPlayable }.map { it.toMediaItem() }
+                ROOT_ID -> {
+                    val binge = repository.getPlayQueue().binge
+                    listOf(browsableItem(QUEUE_ID, binge?.let { "Binge \u00b7 ${it.title}" } ?: "Queue"))
+                }
+                QUEUE_ID -> playableQueue().map { it.toMediaItem() }
                 else -> emptyList()
             }
             LibraryResult.ofItemList(children, params)
@@ -397,6 +410,16 @@ class PlaybackService : MediaLibraryService() {
             }
         }
 
+        /** What Android Auto lists: the downloaded queue, or a binge's episodes up to the first not downloaded yet. */
+        private suspend fun playableQueue(): List<EpisodeWithPodcast> {
+            val queue = repository.getPlayQueue()
+            return if (queue.binge != null) {
+                queue.items.takeWhile { it.isPlayable }
+            } else {
+                queue.items.filter { it.isPlayable }
+            }
+        }
+
         private suspend fun resolve(mediaItems: List<MediaItem>): List<EpisodeWithPodcast> =
             mediaItems.mapNotNull { item ->
                 val query = item.requestMetadata.searchQuery
@@ -412,7 +435,7 @@ class PlaybackService : MediaLibraryService() {
          * matches, or the head of the queue for a bare "play".
          */
         private suspend fun searchQueue(query: String): EpisodeWithPodcast? {
-            val playable = repository.getQueue().filter { it.isPlayable }
+            val playable = playableQueue()
             val q = query.trim()
             if (q.isEmpty()) return playable.firstOrNull()
             return playable.firstOrNull {

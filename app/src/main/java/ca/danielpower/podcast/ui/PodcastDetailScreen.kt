@@ -76,6 +76,8 @@ fun PodcastDetailScreen(
     onUnsubscribe: () -> Unit,
     onStartCatchUp: () -> Unit,
     onStopCatchUp: () -> Unit,
+    bingeing: Boolean,
+    onBinge: () -> Unit,
     onAddToQueue: (Long) -> Unit,
     onPlay: (Long) -> Unit,
     /** The player, for marking the episode loaded in it; [onPause] and [onResume] act on that one. */
@@ -114,6 +116,8 @@ fun PodcastDetailScreen(
                         onUnsubscribe = { confirmUnsubscribe = true },
                         onStartCatchUp = onStartCatchUp,
                         onStopCatchUp = onStopCatchUp,
+                        bingeing = bingeing,
+                        onBinge = onBinge,
                     )
                 }
             }
@@ -193,6 +197,8 @@ private fun Header(
     onUnsubscribe: () -> Unit,
     onStartCatchUp: () -> Unit,
     onStopCatchUp: () -> Unit,
+    bingeing: Boolean,
+    onBinge: () -> Unit,
 ) {
     // The title, author and button fill the artwork's height, with the button level with its bottom.
     Row(Modifier.padding(start = SideMargin, end = SideMargin, top = 8.dp)) {
@@ -238,7 +244,7 @@ private fun Header(
     }
     val catchUpModifier = Modifier.padding(start = SideMargin, end = SideMargin, top = 12.dp)
     when {
-        catchUp != null -> CatchUpBanner(catchUp, onStop = onStopCatchUp, modifier = catchUpModifier)
+        catchUp != null -> CatchUpBanner(catchUp, bingeing, onBinge = onBinge, onStop = onStopCatchUp, modifier = catchUpModifier)
         subscribed == true -> StartCatchUpButton(onClick = onStartCatchUp, modifier = catchUpModifier)
     }
     Spacer(Modifier.height(16.dp))

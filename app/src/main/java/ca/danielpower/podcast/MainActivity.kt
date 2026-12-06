@@ -73,6 +73,8 @@ import ca.danielpower.podcast.playback.PlayerConnection
 import ca.danielpower.podcast.playback.PlayerUiState
 import ca.danielpower.podcast.playback.rememberPlayerUiState
 import ca.danielpower.podcast.ui.AppViewModelFactory
+import ca.danielpower.podcast.ui.BingeGuard
+import ca.danielpower.podcast.ui.rememberBingeGuard
 import ca.danielpower.podcast.ui.EpisodeScreen
 import ca.danielpower.podcast.ui.EpisodeViewModel
 import ca.danielpower.podcast.ui.HistoryScreen
@@ -198,6 +200,7 @@ private fun App(
     PlaybackErrorMessages(player, playbackErrors)
     val onEpisodePage = navController.currentBackStackEntryAsState().value?.destination?.route == EPISODE_ROUTE
     val openSettings = { navController.navigate(SETTINGS_ROUTE) { launchSingleTop = true } }
+    val bingeGuard = rememberBingeGuard(connection)
 
     // From a notification tap. On a cold start this waits for the player to connect, and the
     // episode is read when the effect runs, after the player state has caught up.
@@ -245,12 +248,15 @@ private fun App(
             composable(Tab.Queue.route) {
                 TabPage(chromeHeight) {
                     val vm: QueueViewModel = viewModel(factory = AppViewModelFactory)
-                    val queue by vm.queue.collectAsStateWithLifecycle()
+                    val playQueue by vm.queue.collectAsStateWithLifecycle()
                     val catchUps by vm.catchUps.collectAsStateWithLifecycle()
                     val downloadProgress by DownloadProgress.all.collectAsStateWithLifecycle()
                     val unmetered = rememberOnUnmeteredNetwork()
                     QueueScreen(
-                        queue = queue,
+                        queue = playQueue?.items,
+                        binge = playQueue?.binge,
+                        onExitBinge = vm::exitBinge,
+                        messages = vm.messages,
                         catchUps = catchUps,
                         downloadProgress = downloadProgress,
                         playerState = playerState,
@@ -277,7 +283,7 @@ private fun App(
                     HistoryScreen(
                         history = history,
                         onOpen = openEpisode,
-                        onAddToQueue = vm::addToQueue,
+                        onAddToQueue = { id -> bingeGuard.queue(id) { vm.addToQueue(id) } },
                         onBack = { navController.popBackStack() },
                     )
                 }
@@ -387,7 +393,7 @@ private fun App(
                 "podcast/{podcastId}",
                 arguments = listOf(navArgument("podcastId") { type = NavType.LongType }),
             ) {
-                TabPage(chromeHeight) { PodcastPage(openEpisode, connection, playerState, onBack = { navController.popBackStack() }) }
+                TabPage(chromeHeight) { PodcastPage(openEpisode, connection, playerState, bingeGuard, onBack = { navController.popBackStack() }) }
             }
             // From search: the feed isn't necessarily subscribed to, or even loaded yet.
             composable(
@@ -399,7 +405,7 @@ private fun App(
                     }
                 },
             ) {
-                TabPage(chromeHeight) { PodcastPage(openEpisode, connection, playerState, onBack = { navController.popBackStack() }) }
+                TabPage(chromeHeight) { PodcastPage(openEpisode, connection, playerState, bingeGuard, onBack = { navController.popBackStack() }) }
             }
             composable(
                 EPISODE_ROUTE,
@@ -427,10 +433,12 @@ private fun App(
                         onSkipSilence = { on -> context.settings.update { it.copy(skipSilence = on) } },
                         onBack = { navController.popBackStack() },
                         onPlay = { startMs ->
-                            vm.prepareToPlay()
-                            connection?.play(vm.episodeId, startMs)
+                            bingeGuard.play(vm.episodeId, startMs) {
+                                vm.prepareToPlay()
+                                connection?.play(vm.episodeId, startMs)
+                            }
                         },
-                        onPlayNext = vm::playNext,
+                        onPlayNext = { bingeGuard.queue(vm.episodeId) { vm.playNext() } },
                         playbackErrors = playbackErrors,
                     )
                 }
@@ -447,6 +455,7 @@ private fun PodcastPage(
     openEpisode: (Long) -> Unit,
     connection: PlayerConnection?,
     playerState: PlayerUiState,
+    bingeGuard: BingeGuard,
     onBack: () -> Unit,
 ) {
     val vm: PodcastDetailViewModel = viewModel(factory = AppViewModelFactory)
@@ -465,11 +474,15 @@ private fun PodcastPage(
         onUnsubscribe = vm::unsubscribe,
         onStartCatchUp = vm::startCatchingUp,
         onStopCatchUp = vm::stopCatchingUp,
-        onAddToQueue = vm::addToQueue,
+        bingeing = podcast?.bingeing == true,
+        onBinge = vm::startBinge,
+        onAddToQueue = { id -> bingeGuard.queue(id) { vm.addToQueue(id) } },
         // As on the episode page: queued if it wasn't, and the player moves it to the front.
         onPlay = { id ->
-            vm.addToQueue(id)
-            connection?.play(id)
+            bingeGuard.play(id) {
+                vm.addToQueue(id)
+                connection?.play(id)
+            }
         },
         playerState = playerState,
         onPause = { connection?.controller?.pause() },

@@ -14,6 +14,7 @@ import ca.danielpower.podcast.data.CatchUpProgress
 import ca.danielpower.podcast.data.Chapter
 import ca.danielpower.podcast.data.DirectoryResult
 import ca.danielpower.podcast.data.EpisodeWithPodcast
+import ca.danielpower.podcast.data.PlayQueue
 import ca.danielpower.podcast.data.Podcast
 import ca.danielpower.podcast.data.PodcastRepository
 import ca.danielpower.podcast.data.PodcastStats
@@ -53,7 +54,11 @@ val AppViewModelFactory: ViewModelProvider.Factory = viewModelFactory {
 }
 
 class QueueViewModel(private val repository: PodcastRepository) : ViewModel() {
-    val queue: StateFlow<List<EpisodeWithPodcast>?> = repository.observeQueue().stateIn(this, null)
+    /** The queue, or while bingeing, the binge's episodes. */
+    val queue: StateFlow<PlayQueue?> = repository.observePlayQueue().stateIn(this, null)
+
+    /** Things to show in a snackbar, like a binge having ended. */
+    val messages = repository.messages
 
     /** How far each podcast catching up has got, by the episode it's up to. */
     val catchUps: StateFlow<Map<Long, CatchUpProgress>> = repository.observeCatchUps()
@@ -65,6 +70,7 @@ class QueueViewModel(private val repository: PodcastRepository) : ViewModel() {
     fun undoDismiss(dismissed: Dismissed) =
         viewModelScope.launch { repository.restoreToQueue(dismissed.episodeId, dismissed.queuePosition) }
     fun retryDownload(episodeId: Long) = viewModelScope.launch { repository.retryDownload(episodeId) }
+    fun exitBinge() = viewModelScope.launch { repository.exitBinge() }
 }
 
 class HistoryViewModel(private val repository: PodcastRepository) : ViewModel() {
@@ -254,6 +260,7 @@ class PodcastDetailViewModel(
     fun addToQueue(episodeId: Long) = viewModelScope.launch { repository.addToQueue(episodeId) }
     fun subscribe(catchUp: Boolean) = viewModelScope.launch { podcastId.value?.let { repository.subscribe(it, catchUp) } }
     fun startCatchingUp() = viewModelScope.launch { podcastId.value?.let { repository.startCatchingUp(it) } }
+    fun startBinge() = viewModelScope.launch { podcastId.value?.let { repository.startBinge(it) } }
     fun stopCatchingUp() = viewModelScope.launch { podcastId.value?.let { repository.stopCatchingUp(it) } }
     fun unsubscribe() = viewModelScope.launch { podcastId.value?.let { repository.unsubscribe(it) } }
 }
