@@ -7,12 +7,19 @@ import { log } from './log.ts';
 import { sleep } from './poller.ts';
 
 /** Runs [count] loops that each take a job, run it, and wait a little when there's none. */
-async function pool<T>(count: number, signal: AbortSignal, claim: () => T | undefined, work: (job: T) => Promise<void>): Promise<void> {
+async function pool<T>(count: number, signal: AbortSignal, claim: () => Promise<T | undefined>, work: (job: T) => Promise<void>): Promise<void> {
   const loop = async () => {
     while (!signal.aborted) {
-      const job = claim();
+      let job: T | undefined;
+      try {
+        job = await claim();
+      } catch (error) {
+        log.error('worker', `Couldn't take a job: ${error instanceof Error ? error.message : String(error)}`);
+        await sleep(30_000, signal);
+        continue;
+      }
       if (job === undefined) await sleep(5_000, signal);
-      else await work(job);
+      else await work(job).catch((error: unknown) => log.error('worker', String(error)));
     }
   };
   await Promise.all(Array.from({ length: count }, loop));
@@ -27,9 +34,9 @@ export function runAnalysis(db: Db, config: Config, signal: AbortSignal): Promis
 }
 
 /** Jobs left mid-way by a crash or restart go back to waiting. */
-export function resetInterrupted(db: Db): void {
-  db.exec(`UPDATE episodes SET audio_status = 'pending' WHERE audio_status = 'downloading'`);
-  db.exec(`UPDATE episodes SET analysis_status = 'pending' WHERE analysis_status = 'running'`);
+export async function resetInterrupted(db: Db): Promise<void> {
+  await db.run(`UPDATE episodes SET audio_status = 'pending' WHERE audio_status = 'downloading'`);
+  await db.run(`UPDATE episodes SET analysis_status = 'pending' WHERE analysis_status = 'running'`);
 }
 
 /**
@@ -39,19 +46,21 @@ export function resetInterrupted(db: Db): void {
  */
 export async function evictOldAudio(db: Db, config: Config): Promise<number> {
   const cutoff = now() - config.audioRetentionDays * 86_400_000;
-  const rows = db.prepare(`
+  const rows = await db.all<{ id: number; path: string }>(`
     SELECT id, audio_path AS path FROM episodes
     WHERE audio_status = 'ready' AND COALESCE(last_accessed_at, created_at) < ?
-  `).all(cutoff) as { id: number; path: string }[];
+  `, cutoff);
   for (const row of rows) {
     await rm(row.path, { force: true });
-    db.prepare(`
-      UPDATE episodes SET audio_status = 'evicted', audio_path = NULL, wanted = 0, priority = 0,
-        analysis_status = 'none', audio_attempts = 0, analysis_attempts = 0
-      WHERE id = ?
-    `).run(row.id);
-    db.prepare('DELETE FROM chapters WHERE episode_id = ?').run(row.id);
-    db.prepare('DELETE FROM transcripts WHERE episode_id = ?').run(row.id);
+    await db.transaction(async (tx) => {
+      await tx.run(`
+        UPDATE episodes SET audio_status = 'evicted', audio_path = NULL, wanted = 0, priority = 0,
+          analysis_status = 'none', audio_attempts = 0, analysis_attempts = 0
+        WHERE id = ?
+      `, row.id);
+      await tx.run('DELETE FROM chapters WHERE episode_id = ?', row.id);
+      await tx.run('DELETE FROM transcripts WHERE episode_id = ?', row.id);
+    });
   }
   if (rows.length > 0) log.info('retention', `Deleted audio of ${rows.length} episode(s)`);
   return rows.length;

@@ -1,5 +1,5 @@
 import { XMLParser } from 'fast-xml-parser';
-import { now, transaction, type Db } from './db.ts';
+import { now, type Db } from './db.ts';
 
 export interface ParsedEpisode {
   guid: string;
@@ -102,11 +102,11 @@ export async function fetchFeed(
 }
 
 /** The feed's row id, creating it if it's new. */
-export function ensureFeed(db: Db, url: string): number {
+export async function ensureFeed(db: Db, url: string): Promise<number> {
   const normalized = normalizeFeedUrl(url);
-  db.prepare('INSERT INTO feeds (url) VALUES (?) ON CONFLICT (url) DO NOTHING').run(normalized);
-  const row = db.prepare('SELECT id FROM feeds WHERE url = ?').get(normalized) as { id: number };
-  return row.id;
+  await db.run('INSERT INTO feeds (url) VALUES (?) ON CONFLICT (url) DO NOTHING', normalized);
+  const row = await db.get<{ id: number }>('SELECT id FROM feeds WHERE url = ?', normalized);
+  return row!.id;
 }
 
 /**
@@ -114,76 +114,74 @@ export function ensureFeed(db: Db, url: string): number {
  * matching the app, which downloads only the newest episode on subscribe. After that every new
  * episode is wanted, so it's ready before the app asks.
  */
-export function storeFeed(db: Db, feedId: number, feed: ParsedFeed, cache: { etag?: string | null; lastModified?: string | null }): number[] {
-  return transaction(db, () => {
-    const state = db.prepare('SELECT initialized FROM feeds WHERE id = ?').get(feedId) as { initialized: number };
-    const existing = db.prepare('SELECT id FROM episodes WHERE feed_id = ? AND guid = ?');
-    const insert = db.prepare(`
-      INSERT INTO episodes (feed_id, guid, title, description, enclosure_url, published_at, chapters_url, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    // Metadata can change after release (fixed titles, chapters added later). The enclosure URL is
-    // only updated while we don't hold the audio, so a stored file always matches its row.
-    const update = db.prepare(`
-      UPDATE episodes SET title = ?, description = ?, published_at = ?, chapters_url = ?,
-        enclosure_url = CASE WHEN audio_status IN ('none', 'failed', 'evicted') THEN ? ELSE enclosure_url END
-      WHERE id = ?
-    `);
+export function storeFeed(db: Db, feedId: number, feed: ParsedFeed, cache: { etag?: string | null; lastModified?: string | null }): Promise<number[]> {
+  return db.transaction(async (tx) => {
+    const state = await tx.get<{ initialized: number }>('SELECT initialized FROM feeds WHERE id = ? FOR UPDATE', feedId);
     const created: number[] = [];
     for (const episode of feed.episodes) {
-      const row = existing.get(feedId, episode.guid) as { id: number } | undefined;
+      const row = await tx.get<{ id: number }>('SELECT id FROM episodes WHERE feed_id = ? AND guid = ?', feedId, episode.guid);
       if (row) {
-        update.run(episode.title, episode.description, episode.publishedAt, episode.chaptersUrl, episode.enclosureUrl, row.id);
+        // Metadata can change after release (fixed titles, chapters added later). The enclosure URL is
+        // only updated while we don't hold the audio, so a stored file always matches its row.
+        await tx.run(`
+          UPDATE episodes SET title = ?, description = ?, published_at = ?, chapters_url = ?,
+            enclosure_url = CASE WHEN audio_status IN ('none', 'failed', 'evicted') THEN ? ELSE enclosure_url END
+          WHERE id = ?
+        `, episode.title, episode.description, episode.publishedAt, episode.chaptersUrl, episode.enclosureUrl, row.id);
       } else {
-        const result = insert.run(feedId, episode.guid, episode.title, episode.description, episode.enclosureUrl,
-          episode.publishedAt, episode.chaptersUrl, now());
-        created.push(Number(result.lastInsertRowid));
+        const inserted = await tx.get<{ id: number }>(`
+          INSERT INTO episodes (feed_id, guid, title, description, enclosure_url, published_at, chapters_url, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+        `, feedId, episode.guid, episode.title, episode.description, episode.enclosureUrl, episode.publishedAt, episode.chaptersUrl, now());
+        created.push(inserted!.id);
       }
     }
-    if (state.initialized) {
-      for (const id of created) markWanted(db, id, 0);
+    if (state?.initialized) {
+      for (const id of created) await markWanted(tx, id, 0);
     } else {
-      const newest = db.prepare('SELECT id FROM episodes WHERE feed_id = ? ORDER BY published_at DESC, id DESC LIMIT 1').get(feedId) as { id: number } | undefined;
-      if (newest) markWanted(db, newest.id, 0);
+      const newest = await tx.get<{ id: number }>('SELECT id FROM episodes WHERE feed_id = ? ORDER BY published_at DESC NULLS LAST, id DESC LIMIT 1', feedId);
+      if (newest) await markWanted(tx, newest.id, 0);
     }
-    db.prepare(`UPDATE feeds SET title = COALESCE(?, title), etag = ?, last_modified = ?, initialized = 1, last_error = NULL WHERE id = ?`)
-      .run(feed.title, cache.etag ?? null, cache.lastModified ?? null, feedId);
+    await tx.run('UPDATE feeds SET title = COALESCE(?, title), etag = ?, last_modified = ?, initialized = 1, last_error = NULL WHERE id = ?',
+      feed.title, cache.etag ?? null, cache.lastModified ?? null, feedId);
     return created;
   });
 }
 
 /** Queues an episode's audio for download if it isn't already held or on the way. */
-export function markWanted(db: Db, episodeId: number, priority: number): void {
-  db.prepare(`
+export async function markWanted(db: Db, episodeId: number, priority: number): Promise<void> {
+  await db.run(`
     UPDATE episodes SET
       wanted = 1,
-      priority = MAX(priority, ?),
+      priority = GREATEST(priority, ?),
       last_accessed_at = ?,
       audio_status = CASE WHEN audio_status IN ('none', 'evicted') THEN 'pending' ELSE audio_status END,
       next_attempt_at = CASE WHEN audio_status IN ('none', 'evicted') THEN 0 ELSE next_attempt_at END
     WHERE id = ?
-  `).run(priority, now(), episodeId);
+  `, priority, now(), episodeId);
 }
 
 /** Replaces a user's subscriptions with [urls]. Returns the ids of feeds that are new to the server. */
-export function setSubscriptions(db: Db, userId: number, urls: string[]): { feedIds: number[]; added: number[] } {
-  return transaction(db, () => {
-    const feedIds = [...new Set(urls.map((url) => ensureFeed(db, url)))];
-    const before = new Set((db.prepare('SELECT feed_id FROM subscriptions WHERE user_id = ?').all(userId) as { feed_id: number }[]).map((r) => r.feed_id));
+export function setSubscriptions(db: Db, userId: number, urls: string[]): Promise<{ feedIds: number[]; added: number[] }> {
+  return db.transaction(async (tx) => {
+    const feedIds: number[] = [];
+    for (const url of urls) {
+      const id = await ensureFeed(tx, url);
+      if (!feedIds.includes(id)) feedIds.push(id);
+    }
+    const rows = await tx.all<{ feed_id: number }>('SELECT feed_id FROM subscriptions WHERE user_id = ?', userId);
+    const before = new Set(rows.map((r) => r.feed_id));
     const keep = new Set(feedIds);
-    const remove = db.prepare('DELETE FROM subscriptions WHERE user_id = ? AND feed_id = ?');
-    for (const id of before) if (!keep.has(id)) remove.run(userId, id);
-    const add = db.prepare('INSERT INTO subscriptions (user_id, feed_id, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING');
+    for (const id of before) if (!keep.has(id)) await tx.run('DELETE FROM subscriptions WHERE user_id = ? AND feed_id = ?', userId, id);
     const added: number[] = [];
     for (const id of feedIds) {
       if (!before.has(id)) {
-        add.run(userId, id, now());
+        await tx.run('INSERT INTO subscriptions (user_id, feed_id, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING', userId, id, now());
+        // Fetch newly followed feeds soon rather than on their old schedule.
+        await tx.run('UPDATE feeds SET next_check_at = 0 WHERE id = ?', id);
         added.push(id);
       }
     }
-    // Fetch newly followed feeds soon rather than on their old schedule.
-    const due = db.prepare('UPDATE feeds SET next_check_at = 0 WHERE id = ?');
-    for (const id of added) due.run(id);
     return { feedIds, added };
   });
 }

@@ -1,7 +1,8 @@
 /** Settings read from the environment once at startup. */
 export interface Config {
   port: number;
-  databasePath: string;
+  /** Postgres connection string, e.g. postgresql://podcast:secret@postgres:5432/podcast */
+  databaseUrl: string;
   mediaDir: string;
   /** OpenAI-compatible base URL for transcription, e.g. http://llama-swap:8080/v1 */
   transcribeUrl: string;
@@ -31,7 +32,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const chatUrl = trim(env.CHAT_URL);
   return {
     port: int('PORT', 8080),
-    databasePath: env.DATABASE_PATH ?? 'data/server.db',
+    databaseUrl: env.DATABASE_URL ?? '',
     mediaDir: env.MEDIA_DIR ?? 'data/media',
     transcribeUrl: trim(env.TRANSCRIBE_URL) || chatUrl,
     transcribeModel: env.TRANSCRIBE_MODEL ?? 'whisper',

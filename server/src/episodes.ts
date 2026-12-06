@@ -40,9 +40,9 @@ interface Row {
 }
 
 const SELECT = `
-  SELECT e.id, e.guid, f.url AS feedUrl, e.audio_status AS audioStatus, e.audio_bytes AS audioBytes,
-    e.audio_sha256 AS audioSha256, e.audio_type AS audioType, e.duration_ms AS durationMs, e.audio_error AS audioError,
-    e.analysis_status AS analysisStatus, e.analysis_error AS analysisError, c.version AS chaptersVersion,
+  SELECT e.id, e.guid, f.url AS "feedUrl", e.audio_status AS "audioStatus", e.audio_bytes AS "audioBytes",
+    e.audio_sha256 AS "audioSha256", e.audio_type AS "audioType", e.duration_ms AS "durationMs", e.audio_error AS "audioError",
+    e.analysis_status AS "analysisStatus", e.analysis_error AS "analysisError", c.version AS "chaptersVersion",
     (SELECT COUNT(*) FROM ad_segments a WHERE a.episode_id = e.id) AS ads
   FROM episodes e JOIN feeds f ON f.id = e.feed_id LEFT JOIN chapters c ON c.episode_id = e.id
 `;
@@ -81,19 +81,19 @@ export function toView(row: Row): EpisodeView {
   };
 }
 
-export function findEpisode(db: Db, feedUrl: string, guid: string): EpisodeView | undefined {
+export async function findEpisode(db: Db, feedUrl: string, guid: string): Promise<EpisodeView | undefined> {
   let normalized: string;
   try {
     normalized = normalizeFeedUrl(feedUrl);
   } catch {
     return undefined;
   }
-  const row = db.prepare(`${SELECT} WHERE f.url = ? AND e.guid = ?`).get(normalized, guid) as Row | undefined;
+  const row = await db.get<Row>(`${SELECT} WHERE f.url = ? AND e.guid = ?`, normalized, guid);
   return row ? toView(row) : undefined;
 }
 
-export function episodeById(db: Db, id: number): EpisodeView | undefined {
-  const row = db.prepare(`${SELECT} WHERE e.id = ?`).get(id) as Row | undefined;
+export async function episodeById(db: Db, id: number): Promise<EpisodeView | undefined> {
+  const row = await db.get<Row>(`${SELECT} WHERE e.id = ?`, id);
   return row ? toView(row) : undefined;
 }
 
@@ -102,6 +102,6 @@ export function unknownView(feedUrl: string, guid: string): EpisodeView {
 }
 
 /** Notes that someone used the episode, which keeps its audio from being evicted. */
-export function touch(db: Db, id: number): void {
-  db.prepare('UPDATE episodes SET last_accessed_at = ? WHERE id = ?').run(now(), id);
+export async function touch(db: Db, id: number): Promise<void> {
+  await db.run('UPDATE episodes SET last_accessed_at = ? WHERE id = ?', now(), id);
 }

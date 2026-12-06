@@ -7,12 +7,16 @@ import { runPoller } from './poller.ts';
 import { resetInterrupted, runAnalysis, runDownloads, runRetention } from './workers.ts';
 
 const config = loadConfig();
+if (!config.databaseUrl) {
+  log.error('main', 'Set DATABASE_URL to a Postgres connection string.');
+  process.exit(1);
+}
 if (!config.chatUrl || !config.chatModel) {
   log.error('main', 'Set CHAT_URL and CHAT_MODEL (and TRANSCRIBE_URL / TRANSCRIBE_MODEL if they differ).');
   process.exit(1);
 }
-const db = openDb(config.databasePath);
-resetInterrupted(db);
+const db = await openDb(config.databaseUrl);
+await resetInterrupted(db);
 
 const controller = new AbortController();
 const server = serve({ fetch: createApi({ db, config }).fetch, port: config.port }, ({ port }) => {
@@ -32,7 +36,7 @@ function shutdown(): void {
   server.close();
   // In-flight downloads and model calls aren't awaited; they restart from scratch next time.
   setTimeout(() => process.exit(0), 2_000).unref();
-  void workers.finally(() => { db.close(); process.exit(0); });
+  void workers.finally(async () => { await db.close().catch(() => {}); process.exit(0); });
 }
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);

@@ -18,35 +18,35 @@ export function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
 
-export function createUser(db: Db, name: string): User {
-  const result = db.prepare('INSERT INTO users (name, created_at) VALUES (?, ?)').run(name, now());
-  return { id: Number(result.lastInsertRowid), name };
+export async function createUser(db: Db, name: string): Promise<User> {
+  const row = await db.get<{ id: number }>('INSERT INTO users (name, created_at) VALUES (?, ?) RETURNING id', name, now());
+  return { id: row!.id, name };
 }
 
-export function findUser(db: Db, name: string): User | undefined {
-  return db.prepare('SELECT id, name FROM users WHERE name = ?').get(name) as User | undefined;
+export function findUser(db: Db, name: string): Promise<User | undefined> {
+  return db.get<User>('SELECT id, name FROM users WHERE name = ?', name);
 }
 
-export function createToken(db: Db, userId: number, label?: string): string {
+export async function createToken(db: Db, userId: number, label?: string): Promise<string> {
   const token = generateToken();
-  db.prepare('INSERT INTO api_tokens (user_id, token_hash, label, created_at) VALUES (?, ?, ?, ?)')
-    .run(userId, hashToken(token), label ?? null, now());
+  await db.run('INSERT INTO api_tokens (user_id, token_hash, label, created_at) VALUES (?, ?, ?, ?)',
+    userId, hashToken(token), label ?? null, now());
   return token;
 }
 
 /** The user a bearer token belongs to, or undefined if it's unknown or revoked. */
-export function authenticate(db: Db, token: string): User | undefined {
+export async function authenticate(db: Db, token: string): Promise<User | undefined> {
   if (!token.startsWith(TOKEN_PREFIX)) return undefined;
-  const row = db.prepare(`
-    SELECT t.id AS tokenId, t.last_used_at AS lastUsedAt, u.id, u.name
+  const row = await db.get<{ tokenId: number; lastUsedAt: number | null; id: number; name: string }>(`
+    SELECT t.id AS "tokenId", t.last_used_at AS "lastUsedAt", u.id, u.name
     FROM api_tokens t JOIN users u ON u.id = t.user_id
     WHERE t.token_hash = ? AND t.revoked_at IS NULL
-  `).get(hashToken(token)) as { tokenId: number; lastUsedAt: number | null; id: number; name: string } | undefined;
+  `, hashToken(token));
   if (!row) return undefined;
   // Record use at most once a minute, so busy clients don't turn every read into a write.
   const time = now();
   if (row.lastUsedAt === null || time - row.lastUsedAt > 60_000) {
-    db.prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?').run(time, row.tokenId);
+    await db.run('UPDATE api_tokens SET last_used_at = ? WHERE id = ?', time, row.tokenId);
   }
   return { id: row.id, name: row.name };
 }

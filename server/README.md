@@ -8,41 +8,9 @@ Node 26 runs the TypeScript directly; there's no build step. ffmpeg and ffprobe 
 
 ## Running
 
-On the homelab (DanielPower/homelab), this goes in `podcast-server/compose.yml` beside the other
-stacks. It joins the `proxy` network, which is where Traefik and llama-swap already are, so it
-reaches the models at `http://llama-swap:8080/v1` without going through `llm.bit.vet`. The models
-are the ones `llama-swap/config.yaml` keeps loaded: `qwen4-35b-a3b` for chat and `whisper-v3-large`
-(whisper.cpp's server, which returns `verbose_json` segments) for transcription.
-
-```yaml
-services:
-    podcast-server:
-        image: ghcr.io/danielpower/podcast-server:main
-        container_name: podcast-server
-        restart: unless-stopped
-        environment:
-            CHAT_URL: http://llama-swap:8080/v1
-            CHAT_MODEL: qwen4-35b-a3b
-            TRANSCRIBE_URL: http://llama-swap:8080/v1
-            TRANSCRIBE_MODEL: whisper-v3-large
-        volumes:
-            - ./data:/data
-        labels:
-            - "traefik.enable=true"
-            - "traefik.http.routers.podcast-server.rule=Host(`podcast.danielpower.ca`)"
-            - "traefik.http.routers.podcast-server.entrypoints=websecure"
-            - "traefik.http.routers.podcast-server.tls.certresolver=cloudflare"
-            - "traefik.http.services.podcast-server.loadbalancer.server.port=8080"
-        networks:
-            - proxy
-networks:
-    proxy:
-        external: true
-```
-
-The app talks to it from anywhere, so it goes on a public domain (the `cloudflare` resolver, no
-`private-only`), like libby.bot. No compression middleware: the audio is already compressed and is
-served with Range requests. Then:
+It runs on the homelab as `podcast-server/` in DanielPower/homelab: Postgres for state (the shared
+instance, `DATABASE_URL`), episode audio in `/data/media`, and llama-swap's `qwen4-35b-a3b` and
+`whisper-v3-large` over the `proxy` network, at `podcast.danielpower.ca`.
 
 ```sh
 docker exec podcast-server node src/admin.ts user:create daniel   # prints the API token once
@@ -59,7 +27,8 @@ one request (about 15k tokens an hour); only episodes over 4 hours are split.
 | `CHAT_URL`, `CHAT_MODEL` | required | OpenAI-compatible chat endpoint (base URL ending in `/v1`) and model |
 | `TRANSCRIBE_URL`, `TRANSCRIBE_MODEL` | `CHAT_URL`, `whisper` | OpenAI-compatible `/audio/transcriptions` endpoint and model; should return `verbose_json` segments |
 | `MODEL_API_KEY` | none | Bearer key for the model endpoints, if they need one |
-| `DATABASE_PATH`, `MEDIA_DIR` | `/data/server.db`, `/data/media` | Where state and audio live |
+| `DATABASE_URL` | required | Postgres connection string; the schema is created and migrated on start |
+| `MEDIA_DIR` | `/data/media` | Where episode audio lives |
 | `POLL_MINUTES` | 30 | How often followed feeds are checked |
 | `AUDIO_RETENTION_DAYS` | 30 | Audio not downloaded by anyone for this long is deleted |
 | `DOWNLOAD_CONCURRENCY`, `ANALYSIS_CONCURRENCY` | 2, 1 | Parallel downloads and analyses |
@@ -104,6 +73,6 @@ Episodes without chapters get untitled filler chapters around the ads.
 
 ```sh
 npm install
-npm test
+TEST_DATABASE_URL=postgresql://postgres@localhost/podcast_test npm test   # API tests need a Postgres
 npm run typecheck
 ```
