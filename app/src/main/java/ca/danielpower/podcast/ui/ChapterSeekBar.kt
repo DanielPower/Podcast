@@ -47,11 +47,14 @@ fun ChapterSeekBar(
     gap: Dp = 3.dp,
     activeColor: Color = MaterialTheme.colorScheme.primary,
     trackColor: Color = MaterialTheme.colorScheme.surfaceVariant,
+    adTrackColor: Color = MaterialTheme.podcastColors.adTrack,
+    adActiveColor: Color = MaterialTheme.podcastColors.adPlayed,
     onSeek: ((Long) -> Unit)? = null,
 ) {
     // While dragging, show the drag position instead of the player's.
     var dragFraction by remember { mutableStateOf<Float?>(null) }
     val starts = chapterStarts(chapters, durationMs)
+    val adStarts = chapters.filter { it.isAd }.map { it.startMs }.toSet()
 
     var gestures: Modifier = Modifier
     if (onSeek != null && durationMs > 0) {
@@ -92,18 +95,20 @@ fun ChapterSeekBar(
                 val startFraction = start / total
                 val endFraction = end / total
                 val width = (endFraction - startFraction).coerceAtLeast(0f) * usable
-                drawRoundRect(trackColor, Offset(x, top), Size(width, h), radius)
+                val ad = start in adStarts
+                drawRoundRect(if (ad) adTrackColor else trackColor, Offset(x, top), Size(width, h), radius)
                 val filled = ((progress - startFraction) / (endFraction - startFraction).coerceAtLeast(1e-6f))
                     .coerceIn(0f, 1f)
                 if (filled > 0f) {
-                    drawRoundRect(activeColor, Offset(x, top), Size(width * filled, h), radius)
+                    drawRoundRect(if (ad) adActiveColor else activeColor, Offset(x, top), Size(width * filled, h), radius)
                 }
                 x += width + gapPx
             }
         }
         dragFraction?.let { fraction ->
             val previewMs = (fraction * durationMs).toLong()
-            SeekPreview(previewMs, chapters.chapterAt(previewMs)?.title, fraction, barTop = (height - barHeight) / 2)
+            val chapter = chapters.chapterAt(previewMs)
+            SeekPreview(previewMs, chapter?.let { if (it.isAd && it.title.isNotBlank()) "Sponsor: ${it.title}" else it.displayTitle() }, fraction, barTop = (height - barHeight) / 2)
         }
     }
 }
@@ -147,6 +152,9 @@ private fun chapterStarts(chapters: List<Chapter>, durationMs: Long): List<Long>
     if (starts.isEmpty() || durationMs <= 0) return listOf(0L)
     return if (starts.first() > 0) listOf(0L) + starts else starts
 }
+
+/** A chapter's title, with sponsors that have no title of their own called "Sponsor". */
+fun Chapter.displayTitle(): String = title.ifBlank { if (isAd) "Sponsor" else "" }
 
 /** The chapter playing at [positionMs], if any. */
 fun List<Chapter>.chapterAt(positionMs: Long): Chapter? = lastOrNull { it.startMs <= positionMs }

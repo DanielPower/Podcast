@@ -13,6 +13,8 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import ca.danielpower.podcast.data.DownloadProgress
 import ca.danielpower.podcast.data.DownloadState
+import ca.danielpower.podcast.data.ServerAudio
+import ca.danielpower.podcast.data.SponsorStatus
 import ca.danielpower.podcast.podcastUserAgent
 import ca.danielpower.podcast.repository
 import ca.danielpower.podcast.settings
@@ -66,6 +68,7 @@ class RefreshWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         val result = repository.refreshAll()
         repository.deleteExpiredDownloads()
         repository.deleteUnusedPodcasts()
+        repository.syncSponsorServer()
         return Result.success(
             workDataOf(
                 Refresh.KEY_NEW_EPISODES to result.newEpisodes,
@@ -95,6 +98,19 @@ object Downloads {
         WorkManager.getInstance(context).cancelUniqueWork(name(episodeId))
     }
 
+    /**
+     * Tries the download again after [delayMinutes], from inside the running attempt: the new one
+     * is chained after it, so it starts with a fresh retry count.
+     */
+    fun retryLater(context: Context, episodeId: Long, delayMinutes: Long) {
+        val request = OneTimeWorkRequestBuilder<DownloadWorker>()
+            .setConstraints(networkConstraints(context))
+            .setInitialDelay(delayMinutes, TimeUnit.MINUTES)
+            .setInputData(workDataOf(KEY_EPISODE_ID to episodeId))
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(name(episodeId), ExistingWorkPolicy.APPEND_OR_REPLACE, request)
+    }
+
     internal fun episodeId(worker: CoroutineWorker) = worker.inputData.getLong(KEY_EPISODE_ID, -1)
 }
 
@@ -115,11 +131,44 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
 
         val target = repository.downloadFile(episodeId)
         val partial = repository.partialFile(episodeId)
+
+        // With a sponsor server, the audio comes from there, so it's the same file the server checked
+        // for sponsors. An episode the server couldn't get comes from the feed instead.
+        val server = repository.sponsorServer
+        var fromServer: ServerAudio.Ready? = null
+        if (server.enabled && episode.sponsorStatus != SponsorStatus.FAILED) {
+            when (val audio = repository.serverAudio(episode)) {
+                is ServerAudio.Ready -> {
+                    fromServer = audio
+                    repository.setSponsorStatus(episodeId, SponsorStatus.CHECKING, audio.serverId)
+                }
+                ServerAudio.Wait -> {
+                    repository.setSponsorStatus(episodeId, SponsorStatus.WAITING)
+                    repository.setDownloadState(episodeId, DownloadState.QUEUED)
+                    // Every minute at first, as the server usually has it within minutes, then every five.
+                    val waited = System.currentTimeMillis() - (episode.serverRequestedAt ?: System.currentTimeMillis())
+                    Downloads.retryLater(applicationContext, episodeId, if (waited < 30 * 60_000L) 1 else 5)
+                    return Result.success()
+                }
+                ServerAudio.Failed -> {
+                    repository.setSponsorStatus(episodeId, SponsorStatus.FAILED)
+                    partial.delete()
+                    repository.setDownloadState(episodeId, DownloadState.FAILED)
+                    return Result.failure()
+                }
+            }
+        } else if (episode.sponsorStatus == SponsorStatus.WAITING || episode.sponsorStatus == SponsorStatus.CHECKING) {
+            // The server was disconnected meanwhile.
+            repository.clearSponsor(episodeId)
+            partial.delete()
+        }
+
         repository.setDownloadState(episodeId, DownloadState.DOWNLOADING)
         return try {
             withContext(Dispatchers.IO) {
                 val resumeFrom = if (partial.exists()) partial.length() else 0L
-                val request = Request.Builder().url(episode.audioUrl)
+                val source = fromServer?.let { server.fileRequest(it.path) } ?: Request.Builder().url(episode.audioUrl)
+                val request = source
                     .apply { if (resumeFrom > 0) header("Range", "bytes=$resumeFrom-") }
                     .build()
                 client.newCall(request).execute().use { response ->
@@ -163,6 +212,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
             }
             repository.onDownloadComplete(episodeId, target)
             repository.recordDownload(episodeId, target.length())
+            fromServer?.let { repository.afterServerDownload(episodeId, it) }
             Result.success()
         } catch (e: Exception) {
             if (isStopped) {
@@ -193,5 +243,39 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(2, TimeUnit.MINUTES)
             .build()
+    }
+}
+
+/**
+ * Checks back with the sponsor server for episodes downloaded before it finished looking for
+ * sponsors, every few minutes until none are left.
+ */
+object SponsorCheck {
+    private const val NAME = "sponsor-check"
+
+    fun schedule(context: Context) {
+        WorkManager.getInstance(context).enqueueUniqueWork(NAME, ExistingWorkPolicy.KEEP, request(context))
+    }
+
+    internal fun request(context: Context) = OneTimeWorkRequestBuilder<SponsorCheckWorker>()
+        .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+        .setInitialDelay(3, TimeUnit.MINUTES)
+        .build()
+
+    internal fun again(context: Context) {
+        WorkManager.getInstance(context).enqueueUniqueWork(NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, request(context))
+    }
+}
+
+class SponsorCheckWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result {
+        // If the server can't be reached, the hourly refresh tries again.
+        val still = try {
+            applicationContext.repository.checkSponsors()
+        } catch (e: Exception) {
+            false
+        }
+        if (still) SponsorCheck.again(applicationContext)
+        return Result.success()
     }
 }

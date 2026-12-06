@@ -19,7 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -80,8 +80,11 @@ import androidx.media3.common.Player
 import ca.danielpower.podcast.data.Chapter
 import ca.danielpower.podcast.data.DownloadState
 import ca.danielpower.podcast.data.EpisodeWithPodcast
+import ca.danielpower.podcast.data.SponsorStatus
 import ca.danielpower.podcast.data.formatSpeed
+import ca.danielpower.podcast.playback.AdRange
 import ca.danielpower.podcast.playback.PlayerUiState
+import ca.danielpower.podcast.playback.adRanges
 import java.io.File
 import kotlinx.coroutines.launch
 
@@ -131,6 +134,8 @@ fun EpisodeScreen(
     silenceKeepMs: Int,
     onSpeed: (Float) -> Unit,
     onSkipSilence: (Boolean) -> Unit,
+    /** Null when this build has no sponsor server, which hides the Skip sponsors row. */
+    sponsors: SponsorSkipping?,
     onBack: () -> Unit,
     onPlay: (startMs: Long?) -> Unit,
     onPlayNext: () -> Unit,
@@ -209,6 +214,9 @@ fun EpisodeScreen(
             silenceKeepMs = silenceKeepMs,
             onSpeed = onSpeed,
             onSkipSilence = onSkipSilence,
+            sponsors = sponsors,
+            sponsorStatus = item?.episode?.sponsorStatus ?: SponsorStatus.NONE,
+            adRanges = adRanges(chapters, durationMs().takeIf { it > 0 } ?: Long.MAX_VALUE),
             onDismiss = { speedSheetOpen = false },
         )
     }
@@ -294,8 +302,14 @@ private fun ChapterList(chapters: List<Chapter>, positionMs: (() -> Long)?, onCh
     val position = positionMs?.invoke() ?: 0
     val current = if (positionMs != null) chapters.chapterAt(position) else null
     val colors = MaterialTheme.colorScheme
+    val ads = remember(chapters) { adRanges(chapters, Long.MAX_VALUE).associateBy { it.startMs } }
+    // With sponsors marked, untitled filler chapters (left over where an ad was cut out of one) are hidden.
+    val shown = remember(chapters) {
+        if (ads.isEmpty()) chapters.withIndex().toList()
+        else chapters.withIndex().filter { (_, c) -> c.isAd || c.title.isNotBlank() }
+    }
     LazyColumn(Modifier.fillMaxSize()) {
-        itemsIndexed(chapters, key = { _, chapter -> chapter.startMs }) { index, chapter ->
+        items(shown, key = { it.value.startMs }) { (index, chapter) ->
             val selected = chapter == current
             // Chapters already played (before the current one) fade to the secondary ink.
             val past = current != null && !selected && chapter.startMs < position
@@ -317,18 +331,21 @@ private fun ChapterList(chapters: List<Chapter>, positionMs: (() -> Long)?, onCh
                     modifier = Modifier.width(22.dp),
                 )
                 Text(
-                    chapter.title.ifEmpty { "Untitled chapter" },
+                    chapter.displayTitle().ifEmpty { "Untitled chapter" },
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = if (selected) FontWeight.Bold else null,
                     color = when {
                         selected -> colors.onPrimaryContainer
-                        past -> colors.onSurfaceVariant
+                        past || chapter.isAd -> colors.onSurfaceVariant
                         else -> colors.onSurface
                     },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                ads[chapter.startMs]?.takeIf { chapter.isAd }?.let { ad ->
+                    SponsorTag(ad.endMs.takeIf { it != Long.MAX_VALUE }?.let { it - ad.startMs })
+                }
                 Text(
                     formatDuration(chapter.startMs),
                     style = MaterialTheme.typography.labelMedium,
@@ -337,6 +354,22 @@ private fun ChapterList(chapters: List<Chapter>, positionMs: (() -> Long)?, onCh
             }
         }
     }
+}
+
+/** The ochre outline tag on a sponsor chapter, with its length when known. */
+@Composable
+private fun SponsorTag(lengthMs: Long?) {
+    val ochre = MaterialTheme.colorScheme.tertiary
+    Text(
+        if (lengthMs != null) "Sponsor · ${formatDuration(lengthMs)}" else "Sponsor",
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.Bold,
+        color = ochre,
+        maxLines = 1,
+        modifier = Modifier
+            .border(1.dp, ochre, RoundedCornerShape(3.dp))
+            .padding(horizontal = 6.dp, vertical = 1.dp),
+    )
 }
 
 @Composable
@@ -455,7 +488,7 @@ private fun BottomPane(
             Row(Modifier.fillMaxWidth().height(18.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = if (isCurrent) {
-                        chapter?.let { "Ch. ${chapterIndex + 1} · ${it.title}" } ?: item.podcast.title
+                        chapter?.let { "Ch. ${chapterIndex + 1} · ${it.displayTitle()}" } ?: item.podcast.title
                     } else {
                         notPlayingStatus(episode.played, positionMs, durationMs, queueIndex)
                     },
@@ -563,6 +596,9 @@ private fun SpeedSheet(
     silenceKeepMs: Int,
     onSpeed: (Float) -> Unit,
     onSkipSilence: (Boolean) -> Unit,
+    sponsors: SponsorSkipping?,
+    sponsorStatus: SponsorStatus,
+    adRanges: List<AdRange>,
     onDismiss: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -638,7 +674,52 @@ private fun SpeedSheet(
                 }
                 PaperSwitch(skipSilence, onSkipSilence)
             }
+            if (sponsors != null) {
+                SkipSponsorsRow(sponsors, sponsorStatus, adRanges)
+            }
         }
+    }
+}
+
+/** What the speed sheet needs to show the Skip sponsors row. */
+data class SponsorSkipping(val connected: Boolean, val skip: Boolean, val onSkip: (Boolean) -> Unit)
+
+@Composable
+private fun SkipSponsorsRow(sponsors: SponsorSkipping, status: SponsorStatus, ads: List<AdRange>) {
+    val colors = MaterialTheme.colorScheme
+    val enabled = sponsors.connected
+    val checking = status == SponsorStatus.WAITING || status == SponsorStatus.CHECKING
+    val sub = when {
+        !enabled -> "Connect a server in Settings"
+        checking -> "Still checking this episode for sponsors"
+        status != SponsorStatus.READY -> "This episode wasn't checked for sponsors"
+        ads.isEmpty() -> "No sponsors found in this episode"
+        else -> {
+            val total = ads.sumOf { it.endMs - it.startMs }
+            val count = if (ads.size == 1) "1 sponsor" else "${ads.size} sponsors"
+            "$count in this episode (${formatDuration(total)})"
+        }
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .toggleable(value = sponsors.skip && enabled, enabled = enabled, role = Role.Switch, onValueChange = sponsors.onSkip),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                "Skip sponsors",
+                style = MaterialTheme.typography.bodyLarge,
+                color = if (enabled) colors.onSurface else colors.onSurfaceVariant,
+            )
+            Text(
+                sub,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (enabled && checking) colors.tertiary else colors.onSurfaceVariant,
+            )
+        }
+        PaperSwitch(sponsors.skip && enabled, sponsors.onSkip, enabled = enabled)
     }
 }
 

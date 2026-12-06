@@ -50,6 +50,22 @@ data class FundingLink(val url: String, val label: String)
 
 enum class DownloadState { NONE, QUEUED, DOWNLOADING, DOWNLOADED, FAILED }
 
+/** Where an episode stands with the sponsor server. */
+enum class SponsorStatus {
+    /** Not from the server (no server connected, or downloaded from the feed). No sponsor data. */
+    NONE,
+    /** Waiting for the server to fetch the audio before it can be downloaded from there. */
+    WAITING,
+    /** Downloaded from the server; it's still looking for sponsors. */
+    CHECKING,
+    /** Sponsor chapters are in. */
+    READY,
+    /** The server couldn't get the audio. The episode can be downloaded from the feed instead. */
+    FAILED,
+    /** Downloaded from the server, but its sponsor check gave up. Plays without sponsor data. */
+    UNCHECKED,
+}
+
 @Entity(
     tableName = "episodes",
     foreignKeys = [
@@ -96,6 +112,11 @@ data class Episode(
     @ColumnInfo(defaultValue = "0") val chaptersLoaded: Boolean = false,
     /** When the episode last started playing, or null if it never has. Orders the history. */
     val lastPlayedAt: Long? = null,
+    @ColumnInfo(defaultValue = "NONE") val sponsorStatus: SponsorStatus = SponsorStatus.NONE,
+    /** The episode's id on the sponsor server, once its audio comes from there. */
+    val serverEpisodeId: Long? = null,
+    /** When the app first asked the server for the episode, so it can stop waiting eventually. */
+    val serverRequestedAt: Long? = null,
 )
 
 @Entity(
@@ -117,6 +138,8 @@ data class Chapter(
     val title: String,
     val url: String?,
     val imageUrl: String?,
+    /** A sponsor read, found by the sponsor server. Skipped when Skip sponsors is on. */
+    @ColumnInfo(defaultValue = "0") val isAd: Boolean = false,
 )
 
 /**
@@ -140,6 +163,8 @@ data class DailyStats(
     /** Episodes played to the end. */
     val finished: Int = 0,
     val downloadedBytes: Long = 0,
+    /** Real time skipping sponsors saved. */
+    @ColumnInfo(defaultValue = "0") val sponsorSavedMs: Long = 0,
 )
 
 /** One podcast's [DailyStats] added up over a range of days. */
@@ -152,6 +177,7 @@ data class PodcastStats(
     val silenceSavedMs: Long,
     val finished: Int,
     val downloadedBytes: Long,
+    val sponsorSavedMs: Long,
 )
 
 /** An episode along with the podcast it belongs to, for display. */

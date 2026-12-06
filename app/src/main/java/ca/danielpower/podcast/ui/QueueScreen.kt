@@ -62,6 +62,7 @@ import ca.danielpower.podcast.data.DownloadProgress
 import ca.danielpower.podcast.data.DownloadState
 import ca.danielpower.podcast.data.Episode
 import ca.danielpower.podcast.data.EpisodeWithPodcast
+import ca.danielpower.podcast.data.SponsorStatus
 import ca.danielpower.podcast.data.Podcast
 import kotlinx.coroutines.flow.Flow
 import ca.danielpower.podcast.playback.PlayerUiState
@@ -448,15 +449,21 @@ private fun QueueRow(
                             PlayingStatus(playerState.positionMs, playerState.durationMs, chapters)
                         shownPlaying -> PlayingStatus(episode.positionMs, episode.durationMs ?: 0L, emptyList())
                         !item.isPlayable && !failed -> {
-                            // Waiting for Wi-Fi could take hours, so no busy animation for it.
+                            // Waiting for Wi-Fi or the server could take hours, so no busy animation for them.
                             val wifi = waitingForWifi && episode.downloadState == DownloadState.QUEUED
-                            if (wifi) {
+                            val server = episode.sponsorStatus == SponsorStatus.WAITING &&
+                                episode.downloadState == DownloadState.QUEUED
+                            if (wifi || server) {
                                 ThinBar(0f, MaterialTheme.colorScheme.tertiary, Modifier.width(120.dp).padding(top = 4.dp, bottom = 2.dp))
                             } else {
                                 DownloadBar(episode, progress)
                             }
                             Text(
-                                if (wifi) "Waiting for Wi-Fi" else downloadStatus(episode, progress),
+                                when {
+                                    wifi -> "Waiting for Wi-Fi"
+                                    server -> "Waiting for server"
+                                    else -> downloadStatus(episode, progress)
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.tertiary,
                             )
@@ -488,6 +495,13 @@ private fun QueueRow(
                                     if (failed) downloadStatus(episode, null) else episodeSubtitle(item),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (!failed && episode.sponsorStatus == SponsorStatus.CHECKING) {
+                                Text(
+                                    "Checking for sponsors",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.tertiary,
                                 )
                             }
                         }
@@ -554,7 +568,12 @@ private fun downloadStatus(episode: Episode, progress: DownloadProgress.Bytes?):
             else -> "Downloading · ${progress.downloaded / (1024 * 1024)} MB"
         }
     }
-    DownloadState.FAILED -> "Download failed. Tap to retry."
+    // After the server gave up, retrying fetches the podcast's own file.
+    DownloadState.FAILED -> if (episode.sponsorStatus == SponsorStatus.FAILED) {
+        "The server couldn't get it. Tap to download from the podcast."
+    } else {
+        "Download failed. Tap to retry."
+    }
     else -> "Waiting to download"
 }
 

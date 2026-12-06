@@ -82,6 +82,8 @@ import ca.danielpower.podcast.ui.HistoryViewModel
 import ca.danielpower.podcast.ui.MiniPlayer
 import ca.danielpower.podcast.ui.PaperNavBar
 import ca.danielpower.podcast.ui.PlaybackErrorMessages
+import ca.danielpower.podcast.ui.SponsorSkipMessages
+import ca.danielpower.podcast.ui.SponsorSkipping
 import ca.danielpower.podcast.ui.PaperNavItem
 import ca.danielpower.podcast.ui.PodcastDetailScreen
 import ca.danielpower.podcast.ui.PodcastDetailViewModel
@@ -198,6 +200,7 @@ private fun App(
     // Shown above the mini player, or on an episode's page above its controls.
     val playbackErrors = remember { SnackbarHostState() }
     PlaybackErrorMessages(player, playbackErrors)
+    SponsorSkipMessages(player, playbackErrors)
     val onEpisodePage = navController.currentBackStackEntryAsState().value?.destination?.route == EPISODE_ROUTE
     val openSettings = { navController.navigate(SETTINGS_ROUTE) { launchSingleTop = true } }
     val bingeGuard = rememberBingeGuard(connection)
@@ -417,6 +420,8 @@ private fun App(
                     val episode by vm.episode.collectAsStateWithLifecycle()
                     val chapters by vm.chapters.collectAsStateWithLifecycle()
                     val queueIndex by vm.queueIndex.collectAsStateWithLifecycle()
+                    val sponsorServer = context.repository.sponsorServer
+                    val serverConnection by sponsorServer.connection.collectAsStateWithLifecycle()
                     EpisodeScreen(
                         item = episode,
                         chapters = chapters,
@@ -431,6 +436,11 @@ private fun App(
                         silenceKeepMs = appSettings.silenceKeepMs,
                         onSpeed = { speed -> context.settings.update { it.copy(playbackSpeed = speed) } },
                         onSkipSilence = { on -> context.settings.update { it.copy(skipSilence = on) } },
+                        sponsors = if (sponsorServer.baseUrl == null) null else SponsorSkipping(
+                            connected = serverConnection.connected,
+                            skip = appSettings.skipSponsors,
+                            onSkip = { on -> context.settings.update { it.copy(skipSponsors = on) } },
+                        ),
                         onBack = { navController.popBackStack() },
                         onPlay = { startMs ->
                             bingeGuard.play(vm.episodeId, startMs) {

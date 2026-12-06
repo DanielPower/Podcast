@@ -66,8 +66,8 @@ fun MiniPlayer(
                 )
                 val chapter = chapters.chapterAt(state.positionMs)
                 Text(
-                    if (chapter != null && chapter.title.isNotEmpty()) {
-                        "Ch. ${chapters.indexOf(chapter) + 1} · ${chapter.title}"
+                    if (chapter != null && chapter.displayTitle().isNotEmpty()) {
+                        "Ch. ${chapters.indexOf(chapter) + 1} · ${chapter.displayTitle()}"
                     } else {
                         buildString {
                             append(formatDuration(state.positionMs))

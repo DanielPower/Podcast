@@ -3,6 +3,7 @@ package ca.danielpower.podcast.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -12,10 +13,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -43,14 +46,14 @@ import ca.danielpower.podcast.data.PodcastStats
 /** The four numbers the tab shows. Each can be broken down by podcast. */
 enum class StatsMetric(val label: String, val breakdown: String) {
     LISTENED("Listened", "by time listened"),
-    SAVED("Saved by skip silence", "by time saved"),
+    SAVED("Time saved", "by time saved"),
     FINISHED("Episodes finished", "by episodes finished"),
     DOWNLOADED("Downloaded", "by size downloaded"),
     ;
 
     fun of(stats: PodcastStats): Long = when (this) {
         LISTENED -> stats.listenedMs
-        SAVED -> stats.silenceSavedMs
+        SAVED -> stats.silenceSavedMs + stats.sponsorSavedMs
         FINISHED -> stats.finished.toLong()
         DOWNLOADED -> stats.downloadedBytes
     }
@@ -97,6 +100,9 @@ fun StatisticsScreen(
                     trailing = metric.breakdown,
                 )
             }
+            if (metric == StatsMetric.SAVED && ui.byPodcast.any { it.sponsorSavedMs > 0 }) {
+                item { SavedLegend() }
+            }
             val rows = ui.byPodcast.filter { metric.of(it) > 0 }.sortedByDescending { metric.of(it) }
             if (rows.isEmpty()) {
                 item {
@@ -111,7 +117,9 @@ fun StatisticsScreen(
             } else {
                 val max = metric.of(rows.first()).toFloat()
                 items(rows, key = { it.podcastId }) { stats ->
-                    BreakdownRow(stats, metric.format(metric.of(stats)), metric.of(stats) / max)
+                    // Time saved splits each bar into silence (accent) and sponsors (ochre).
+                    val sponsorFraction = if (metric == StatsMetric.SAVED) stats.sponsorSavedMs / max else 0f
+                    BreakdownRow(stats, metric.format(metric.of(stats)), metric.of(stats) / max, sponsorFraction)
                 }
             }
             item { Spacer(Modifier.height(16.dp)) }
@@ -153,7 +161,9 @@ private fun PeriodStepper(ui: StatsUi, onPrevious: () -> Unit, onNext: () -> Uni
 @Composable
 private fun Tiles(ui: StatsUi, selected: StatsMetric, onSelect: (StatsMetric) -> Unit) {
     val listened = ui.byPodcast.sumOf { it.listenedMs }
-    val saved = ui.byPodcast.sumOf { it.silenceSavedMs }
+    val silence = ui.byPodcast.sumOf { it.silenceSavedMs }
+    val sponsors = ui.byPodcast.sumOf { it.sponsorSavedMs }
+    val saved = silence + sponsors
     val finished = ui.byPodcast.sumOf { it.finished }
     val downloaded = ui.byPodcast.sumOf { it.downloadedBytes }
     val days = ui.period.daysCounted(ui.today, ui.firstDay)
@@ -161,7 +171,15 @@ private fun Tiles(ui: StatsUi, selected: StatsMetric, onSelect: (StatsMetric) ->
 
     val tiles = listOf(
         Triple(StatsMetric.LISTENED, formatStatTime(listened), if (days > 1) "about ${formatStatTime(listened / days)} a day" else ""),
-        Triple(StatsMetric.SAVED, formatStatTime(saved), if (listened > 0) "${saved * 100 / listened}% of listening" else ""),
+        Triple(
+            StatsMetric.SAVED,
+            formatStatTime(saved),
+            when {
+                sponsors > 0 -> "Silence ${formatStatTime(silence)}\nSponsors ${formatStatTime(sponsors)}"
+                listened > 0 -> "${saved * 100 / listened}% of listening"
+                else -> ""
+            },
+        ),
         Triple(StatsMetric.FINISHED, finished.toString(), if (finishedFrom > 0) "from $finishedFrom ${if (finishedFrom == 1) "podcast" else "podcasts"}" else ""),
         Triple(StatsMetric.DOWNLOADED, StatsMetric.DOWNLOADED.format(downloaded), "${formatBytes(ui.onPhoneBytes)} on the phone now"),
     )
@@ -193,12 +211,12 @@ private fun Tile(label: String, value: String, sub: String, selected: Boolean, o
     ) {
         Text(label, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(value, fontFamily = Gothic, fontSize = 23.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold)
-        Text(sub, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(sub, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 
 @Composable
-private fun BreakdownRow(stats: PodcastStats, value: String, fraction: Float) {
+private fun BreakdownRow(stats: PodcastStats, value: String, fraction: Float, sponsorFraction: Float) {
     Row(
         Modifier.fillMaxWidth().padding(horizontal = SideMargin, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -217,7 +235,37 @@ private fun BreakdownRow(stats: PodcastStats, value: String, fraction: Float) {
                 Spacer(Modifier.width(8.dp))
                 Text(value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
             }
-            ThinBar(fraction, MaterialTheme.colorScheme.primary, height = 4.dp)
+            if (sponsorFraction > 0f) {
+                SplitBar(fraction - sponsorFraction, sponsorFraction)
+            } else {
+                ThinBar(fraction, MaterialTheme.colorScheme.primary, height = 4.dp)
+            }
+        }
+    }
+}
+
+/** A [ThinBar] with two parts: silence saved in the accent, then sponsors in ochre. */
+@Composable
+private fun SplitBar(first: Float, second: Float) {
+    Row(Modifier.fillMaxWidth().height(4.dp).background(MaterialTheme.podcastColors.track)) {
+        if (first > 0f) Box(Modifier.weight(first).fillMaxHeight().background(MaterialTheme.colorScheme.primary))
+        Box(Modifier.weight(second).fillMaxHeight().background(MaterialTheme.colorScheme.tertiary))
+        val rest = 1f - first - second
+        if (rest > 0.001f) Spacer(Modifier.weight(rest))
+    }
+}
+
+@Composable
+private fun SavedLegend() {
+    Row(
+        Modifier.padding(start = SideMargin, end = SideMargin, bottom = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        for ((label, color) in listOf("Silence" to MaterialTheme.colorScheme.primary, "Sponsors" to MaterialTheme.colorScheme.tertiary)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Box(Modifier.size(10.dp).background(color, RoundedCornerShape(2.dp)))
+                Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
     }
 }
@@ -225,7 +273,7 @@ private fun BreakdownRow(stats: PodcastStats, value: String, fraction: Float) {
 private fun emptyText(ui: StatsUi, metric: StatsMetric): String = when {
     ui.firstDay == null -> "Nothing yet. Statistics are kept from now on, so listen to something and it'll show up here."
     metric == StatsMetric.SAVED && ui.byPodcast.any { it.listenedMs > 0 } ->
-        "Skip silence hasn't cut anything in this period. It's in Settings, and under the speed button."
+        "Nothing was skipped in this period. Skip silence is in Settings, and under the speed button."
     else -> "Nothing in this period."
 }
 

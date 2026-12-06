@@ -1,0 +1,24 @@
+{
+  "name": "podcast-sponsor-server",
+  "private": true,
+  "type": "module",
+  "description": "Follows podcast feeds, keeps a copy of each episode and finds sponsor reads, for the podcast app's Skip sponsors.",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "admin": "node src/admin.ts",
+    "test": "node --test test/",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "fast-xml-parser": "^5.12.1",
+    "hono": "^4.13.23"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}
