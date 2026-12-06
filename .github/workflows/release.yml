@@ -13,6 +13,8 @@ on:
       - .github/workflows/release.yml
       - app/build.gradle.kts
       - app/proguard-rules.pro
+  # To publish main again when a push's release failed.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -55,7 +57,7 @@ jobs:
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: ./gradlew assembleRelease
       - name: Publish GitHub release
-        if: github.event_name == 'push'
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
