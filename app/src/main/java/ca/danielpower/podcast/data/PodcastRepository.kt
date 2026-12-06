@@ -6,7 +6,14 @@ import android.util.Log
 import ca.danielpower.podcast.work.Downloads
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -66,6 +73,29 @@ class PodcastRepository(
     fun observeEpisodes(podcastId: Long) = episodes.observeForPodcast(podcastId)
     fun observeHistory() = episodes.observeHistory()
     fun observeCatchUps() = podcasts.observeCatchUps()
+    fun observeBinge() = podcasts.observeBingeing()
+
+    /** What plays: the queue, or while bingeing, the binged podcast's episodes in order. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun observePlayQueue(): Flow<PlayQueue> = podcasts.observeBingeing()
+        .distinctUntilChanged()
+        .flatMapLatest { binge ->
+            if (binge == null) {
+                episodes.observeQueue().map { PlayQueue(it, null) }
+            } else {
+                episodes.observeBingeList().map { PlayQueue(it, binge) }
+            }
+        }
+
+    suspend fun getPlayQueue(): PlayQueue {
+        val binge = podcasts.getBingeing()
+        return PlayQueue(if (binge == null) episodes.getQueue() else episodes.getBingeList(), binge)
+    }
+
+    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
+
+    /** Things to tell the user about the queue that happened on their own, like a binge ending. */
+    val messages = _messages.asSharedFlow()
 
     suspend fun getQueue() = episodes.getQueue()
     suspend fun getEpisode(id: Long) = episodes.getWithPodcast(id)
@@ -117,6 +147,7 @@ class PodcastRepository(
      * in the database, unsubscribed, so its page can still be shown.
      */
     suspend fun unsubscribe(podcastId: Long) {
+        if (podcasts.getBingeing()?.id == podcastId) endBinge()
         val now = System.currentTimeMillis()
         for (episode in episodes.getForPodcast(podcastId)) {
             if (episode.queuePosition != null) episodes.removeFromQueue(episode.id, now)
@@ -142,8 +173,63 @@ class PodcastRepository(
         first?.let { addToQueue(it.id) }
     }
 
-    /** Stops catching up. The episode it was up to stays queued, and new episodes are queued again. */
-    suspend fun stopCatchingUp(podcastId: Long) = podcasts.setCatchUp(podcastId, null)
+    /**
+     * Stops catching up. The episode it was up to stays queued, and new episodes are queued again.
+     * A binge on it ends first.
+     */
+    suspend fun stopCatchingUp(podcastId: Long) {
+        if (podcasts.getBingeing()?.id == podcastId) endBinge()
+        podcasts.setCatchUp(podcastId, null)
+    }
+
+    /**
+     * Replaces the queue with the podcast's episodes from the one it's catching up on, oldest first,
+     * until [endBinge]. The queue itself is left as it is underneath. A binge on another podcast ends.
+     */
+    suspend fun startBinge(podcastId: Long) {
+        val podcast = podcasts.get(podcastId) ?: return
+        if (podcast.catchUpEpisodeId == null || podcast.bingeing) return
+        endBinge()
+        podcasts.setBingeing(podcastId)
+        prefetchBinge()
+    }
+
+    /**
+     * Brings the queue back. The episode the binge was on goes to the top of it, so it carries on
+     * playing, and catching up carries on from there. Downloads of later episodes the binge started
+     * are stopped, and finished ones are deleted after the usual week.
+     */
+    suspend fun endBinge(message: String? = null) {
+        val podcast = podcasts.getBingeing() ?: return
+        // Queued before the binge ends, so the player finds it in the queue and keeps playing it.
+        podcast.catchUpEpisodeId?.let { id ->
+            episodes.moveToFront(id)
+            downloadIfNeeded(id)
+        }
+        podcasts.setBingeing(null)
+        for (id in episodes.getUnqueuedDownloads(podcast.id)) cancelDownload(id)
+        episodes.expireUnqueued(podcast.id, System.currentTimeMillis())
+        message?.let { _messages.tryEmit(it) }
+    }
+
+    /** Exit on the queue page. */
+    suspend fun exitBinge() {
+        val podcast = podcasts.getBingeing() ?: return
+        endBinge("Binge ended \u00b7 ${podcast.title} is still catching up")
+    }
+
+    /** Keeps the binge's next few episodes downloaded, without downloading the whole back catalogue. */
+    private suspend fun prefetchBinge() {
+        for (item in episodes.getBingeList().take(BINGE_DOWNLOADS)) downloadIfNeeded(item.episode.id)
+    }
+
+    /** Starts downloading an episode that hasn't been, without queuing it. */
+    private suspend fun downloadIfNeeded(episodeId: Long) {
+        val episode = episodes.get(episodeId) ?: return
+        if (episode.downloadState != DownloadState.NONE) return
+        episodes.setDownload(episodeId, DownloadState.QUEUED, null)
+        Downloads.enqueue(context, episodeId)
+    }
 
     /** What a step of catching up did, so undoing the dismissal that caused it can take it back. */
     private data class CatchUpStep(val podcastId: Long, val from: Long, val next: Long?, val nextWasQueued: Boolean)
@@ -158,6 +244,11 @@ class PodcastRepository(
         val podcast = podcasts.getCatchingUpOn(episode.id) ?: return null
         val next = episodes.nextUnplayedAfter(podcast.id, episode.publishedAt, episode.id)
         podcasts.setCatchUp(podcast.id, next?.id)
+        if (podcast.bingeing) {
+            // The binge already lists the next episode, and the queue gets it when the binge ends.
+            if (next == null) endBinge("Caught up on ${podcast.title}")
+            return CatchUpStep(podcast.id, episode.id, next?.id, nextWasQueued = true)
+        }
         next?.let { addToQueue(it.id) }
         return CatchUpStep(podcast.id, episode.id, next?.id, next?.queuePosition != null)
     }
@@ -309,14 +400,22 @@ class PodcastRepository(
     }
 
     /** Restarts a failed download, keeping the episode's place in the queue. */
-    suspend fun retryDownload(episodeId: Long) = startDownload(episodeId)
+    suspend fun retryDownload(episodeId: Long) = restartDownload(episodeId)
+
+    /** Downloads again, queuing the episode only if it was queued (a binge's aren't). */
+    private suspend fun restartDownload(episodeId: Long) {
+        val episode = episodes.get(episodeId) ?: return
+        if (episode.queuePosition != null) return startDownload(episodeId)
+        episodes.setDownload(episodeId, DownloadState.QUEUED, null)
+        Downloads.enqueue(context, episodeId)
+    }
 
     /** Deletes a download that won't play and fetches it again, keeping the episode's place in the queue. */
     suspend fun redownload(episodeId: Long) {
         val episode = episodes.get(episodeId) ?: return
         episode.localPath?.let { File(it).delete() }
         partialFile(episodeId).delete()
-        startDownload(episodeId)
+        restartDownload(episodeId)
     }
 
     suspend fun moveToFront(episodeId: Long) = episodes.moveToFront(episodeId)
@@ -339,35 +438,52 @@ class PodcastRepository(
      * episode is queued, as dismissing counts as skipping.
      */
     suspend fun dismiss(episodeId: Long) {
+        val binge = podcasts.getBingeing()
+        val inBinge = binge != null && episodes.get(episodeId)?.podcastId == binge.id
+        // Skipping in a binge marks the episode played, so neither the binge nor catching up comes
+        // back to it. Undo takes that back.
+        if (inBinge) episodes.setPlayed(episodeId, true)
+        bingeSkip = episodeId.takeIf { inBinge }
         val episode = removeFromQueue(episodeId) ?: return
         lastCatchUpStep = catchUpAfter(episode)
+        if (inBinge) prefetchBinge()
     }
+
+    /** An episode skipped in a binge by the last [dismiss], so undoing it can mark it unplayed again. */
+    private var bingeSkip: Long? = null
 
     private suspend fun removeFromQueue(episodeId: Long): Episode? {
         episodes.removeFromQueue(episodeId, System.currentTimeMillis())
         val episode = episodes.get(episodeId) ?: return null
-        if (episode.downloadState != DownloadState.DOWNLOADED) {
-            // State first, so the cancelled download doesn't put itself back to waiting.
-            episodes.setDownload(episodeId, DownloadState.NONE, null)
-            Downloads.cancel(context, episodeId)
-            partialFile(episodeId).delete()
-        }
+        if (episode.downloadState != DownloadState.DOWNLOADED) cancelDownload(episodeId)
         return episode
+    }
+
+    private suspend fun cancelDownload(episodeId: Long) {
+        // State first, so the cancelled download doesn't put itself back to waiting.
+        episodes.setDownload(episodeId, DownloadState.NONE, null)
+        Downloads.cancel(context, episodeId)
+        partialFile(episodeId).delete()
     }
 
     /**
      * Undoes [dismiss]: puts the episode back where it was, restarting its download if that was
      * cancelled. A podcast catching up goes back to it, taking back the next episode it queued.
      */
-    suspend fun restoreToQueue(episodeId: Long, queuePosition: Long) {
+    suspend fun restoreToQueue(episodeId: Long, queuePosition: Long?) {
         lastCatchUpStep?.takeIf { it.from == episodeId }?.let { step ->
             lastCatchUpStep = null
             if (step.next != null && !step.nextWasQueued) removeFromQueue(step.next)
             podcasts.setCatchUp(step.podcastId, episodeId)
         }
-        episodes.setQueuePosition(episodeId, queuePosition)
+        if (bingeSkip == episodeId) {
+            bingeSkip = null
+            episodes.setPlayed(episodeId, false)
+        }
+        // A binge episode that wasn't in the queue isn't put in it.
+        if (queuePosition != null) episodes.setQueuePosition(episodeId, queuePosition)
         val episode = episodes.get(episodeId) ?: return
-        if (episode.downloadState != DownloadState.DOWNLOADED) startDownload(episodeId)
+        if (episode.downloadState != DownloadState.DOWNLOADED) restartDownload(episodeId)
     }
 
     /** Called when an episode plays to the end. A podcast catching up on it queues its next episode. */
@@ -377,6 +493,7 @@ class PodcastRepository(
         stats.add(today(), episode.podcastId, finished = 1)
         episodes.removeFromQueue(episodeId, System.currentTimeMillis())
         catchUpAfter(episode)
+        if (podcasts.getBingeing() != null) prefetchBinge()
     }
 
     /** Deletes the files of episodes that have been out of the queue for longer than the "keep" setting. */
@@ -499,6 +616,9 @@ class PodcastRepository(
     companion object {
         private const val TAG = "PodcastRepository"
         private const val DAY_MS = 24L * 60 * 60 * 1000
+
+        /** How many of a binge's episodes are kept downloaded: the one playing and the next two. */
+        private const val BINGE_DOWNLOADS = 3
         private val REVALIDATE = CacheControl.Builder().maxAge(0, TimeUnit.SECONDS).build()
     }
 }

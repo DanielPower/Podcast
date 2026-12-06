@@ -32,7 +32,15 @@ data class Podcast(
      * or dismissing it queues the next oldest unplayed episode. Null when not catching up.
      */
     val catchUpEpisodeId: Long? = null,
+    /**
+     * Whether the queue is replaced by this podcast's episodes from [catchUpEpisodeId] on, oldest
+     * first. At most one podcast binges at a time, and only one catching up.
+     */
+    @ColumnInfo(defaultValue = "0") val bingeing: Boolean = false,
 )
+
+/** What plays: the queue, or while [binge] is set, that podcast's episodes in order. */
+data class PlayQueue(val items: List<EpisodeWithPodcast>, val binge: Podcast?)
 
 /** How far a podcast is through catching up: its [episodeId] is episode [number] of [total], oldest first. */
 data class CatchUpProgress(val podcastId: Long, val episodeId: Long, val number: Int, val total: Int)

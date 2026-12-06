@@ -64,6 +64,16 @@ interface PodcastDao {
     @Query("UPDATE podcasts SET catchUpEpisodeId = :episodeId WHERE id = :id")
     suspend fun setCatchUp(id: Long, episodeId: Long?)
 
+    /** Only one podcast binges at a time, so this also ends any other binge. */
+    @Query("UPDATE podcasts SET bingeing = CASE WHEN id = :id THEN 1 ELSE 0 END")
+    suspend fun setBingeing(id: Long?)
+
+    @Query("SELECT * FROM podcasts WHERE bingeing = 1 LIMIT 1")
+    fun observeBingeing(): Flow<Podcast?>
+
+    @Query("SELECT * FROM podcasts WHERE bingeing = 1 LIMIT 1")
+    suspend fun getBingeing(): Podcast?
+
     @Query("SELECT * FROM podcasts WHERE catchUpEpisodeId = :episodeId")
     suspend fun getCatchingUpOn(episodeId: Long): Podcast?
 
@@ -103,6 +113,26 @@ abstract class EpisodeDao {
 
     @Query("$EPISODE_LIST_ITEM WHERE e.queuePosition IS NOT NULL ORDER BY e.queuePosition")
     abstract suspend fun getQueue(): List<EpisodeWithPodcast>
+
+    /**
+     * While bingeing: the episode the podcast is catching up on, then every unplayed episode after
+     * it, oldest first.
+     */
+    @Query(
+        """$EPISODE_LIST_ITEM JOIN episodes c ON c.id = p.catchUpEpisodeId WHERE p.bingeing = 1
+        AND (e.id = c.id OR (e.played = 0 AND (e.publishedAt > c.publishedAt
+            OR (e.publishedAt = c.publishedAt AND e.id > c.id))))
+        ORDER BY e.publishedAt, e.id""",
+    )
+    abstract fun observeBingeList(): Flow<List<EpisodeWithPodcast>>
+
+    @Query(
+        """$EPISODE_LIST_ITEM JOIN episodes c ON c.id = p.catchUpEpisodeId WHERE p.bingeing = 1
+        AND (e.id = c.id OR (e.played = 0 AND (e.publishedAt > c.publishedAt
+            OR (e.publishedAt = c.publishedAt AND e.id > c.id))))
+        ORDER BY e.publishedAt, e.id""",
+    )
+    abstract suspend fun getBingeList(): List<EpisodeWithPodcast>
 
     /** Every episode that has been played, most recently played first. */
     @Query("$EPISODE_LIST_ITEM WHERE e.lastPlayedAt IS NOT NULL ORDER BY e.lastPlayedAt DESC")
@@ -179,6 +209,23 @@ abstract class EpisodeDao {
 
     @Query("UPDATE episodes SET lastPlayedAt = :now WHERE id = :id")
     abstract suspend fun setLastPlayed(id: Long, now: Long)
+
+    /** Marks an episode skipped in a binge as played (or takes that back), keeping its position. */
+    @Query("UPDATE episodes SET played = :played WHERE id = :id")
+    abstract suspend fun setPlayed(id: Long, played: Boolean)
+
+    /** Downloads of the podcast's that aren't queued, so they're deleted after the usual week. */
+    @Query(
+        """UPDATE episodes SET removedFromQueueAt = :now WHERE podcastId = :podcastId
+        AND queuePosition IS NULL AND localPath IS NOT NULL AND removedFromQueueAt IS NULL""",
+    )
+    abstract suspend fun expireUnqueued(podcastId: Long, now: Long)
+
+    @Query(
+        """SELECT id FROM episodes WHERE podcastId = :podcastId AND queuePosition IS NULL
+        AND downloadState IN ('QUEUED', 'DOWNLOADING')""",
+    )
+    abstract suspend fun getUnqueuedDownloads(podcastId: Long): List<Long>
 
     @Query("UPDATE episodes SET played = 1, positionMs = 0 WHERE id = :id")
     abstract suspend fun markPlayed(id: Long)
