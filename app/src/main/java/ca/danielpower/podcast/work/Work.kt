@@ -1,6 +1,7 @@
 package ca.danielpower.podcast.work
 
 import android.content.Context
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -269,11 +270,11 @@ object SponsorCheck {
 
 class SponsorCheckWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
-        // If the server can't be reached, the hourly refresh tries again.
         val still = try {
             applicationContext.repository.checkSponsors()
         } catch (e: Exception) {
-            false
+            // The server couldn't be reached: try again soon, backing off, rather than waiting for the hourly refresh.
+            return Result.retry()
         }
         if (still) SponsorCheck.again(applicationContext)
         return Result.success()

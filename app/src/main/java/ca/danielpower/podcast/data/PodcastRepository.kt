@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.Cache
 import okhttp3.CacheControl
 import okhttp3.OkHttpClient
@@ -78,6 +80,8 @@ class PodcastRepository(
 
     /** For work that should finish even if the screen that started it is closed. */
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    /** One sponsor check at a time, so two callers don't load the same chapters twice. */
+    private val sponsorCheckLock = Mutex()
 
     fun observePodcasts() = podcasts.observeSubscribed()
     fun observePodcast(id: Long) = podcasts.observe(id)
@@ -463,6 +467,9 @@ class PodcastRepository(
     suspend fun loadServerChapters(episodeId: Long, path: String) {
         val chapters = sponsorServer.chapters(path)
             .distinctBy { it.startMs }
+            // Older server results cover a chapterless, ad-free episode with one untitled chapter: that's no chapters.
+            .takeUnless { list -> list.none { it.isAd || it.title.isNotBlank() } }
+            .orEmpty()
             .map { Chapter(episodeId, it.startMs, it.title, it.url, it.imageUrl, isAd = it.isAd) }
         episodes.replaceChapters(episodeId, chapters)
         episodes.setSponsorStatus(episodeId, SponsorStatus.READY, null)
@@ -472,7 +479,24 @@ class PodcastRepository(
      * Picks up sponsor chapters for episodes downloaded from the server while it was still looking.
      * Returns whether any are still being checked.
      */
-    suspend fun checkSponsors(): Boolean {
+    suspend fun checkSponsors(): Boolean = sponsorCheckLock.withLock { checkSponsorsLocked() }
+
+    /**
+     * Checks now, if anything is waiting on the server: [episodeId] only, or any episode when null.
+     * For the app in the foreground, and when an episode still being checked is opened or played. Never throws.
+     */
+    suspend fun checkSponsorsSoon(episodeId: Long? = null) {
+        if (!sponsorServer.enabled) return
+        try {
+            val waiting = if (episodeId != null) episodes.get(episodeId)?.sponsorStatus == SponsorStatus.CHECKING
+            else episodes.getCheckingSponsors().isNotEmpty()
+            if (waiting) checkSponsors()
+        } catch (e: Exception) {
+            Log.w(TAG, "Sponsor check failed", e)
+        }
+    }
+
+    private suspend fun checkSponsorsLocked(): Boolean {
         val checking = episodes.getCheckingSponsors()
         if (checking.isEmpty()) return false
         val feeds = checking.map { it.podcastId }.distinct().associateWith { podcasts.get(it)?.feedUrl }

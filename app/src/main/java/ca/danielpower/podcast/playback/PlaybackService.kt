@@ -138,6 +138,7 @@ class PlaybackService : MediaLibraryService() {
                 if (id != loadedEpisodeId.value) ads = emptyList()
                 loadedEpisodeId.value = id
                 allowedAd = null
+                if (id != null) scope.launch { repository.checkSponsorsSoon(id) }
             }
 
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
@@ -153,7 +154,11 @@ class PlaybackService : MediaLibraryService() {
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (isPlaying) {
-                    currentEpisodeId?.let { id -> scope.launch { repository.markPlaying(id) } }
+                    currentEpisodeId?.let { id ->
+                        scope.launch { repository.markPlaying(id) }
+                        // A good moment to pick up sponsors the server has found since.
+                        scope.launch { repository.checkSponsorsSoon(id) }
+                    }
                     startListening()
                 } else {
                     saveCurrentPosition()
