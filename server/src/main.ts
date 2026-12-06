@@ -4,6 +4,7 @@ import { loadConfig } from './config.ts';
 import { openDb } from './db.ts';
 import { log } from './log.ts';
 import { runPoller } from './poller.ts';
+import { createStatus } from './status.ts';
 import { resetInterrupted, runAnalysis, runDownloads, runRetention } from './workers.ts';
 
 const config = loadConfig();
@@ -23,6 +24,12 @@ const server = serve({ fetch: createApi({ db, config }).fetch, port: config.port
   log.info('main', `Listening on port ${port}`);
 });
 
+const status = config.statusPort > 0
+  ? serve({ fetch: createStatus({ db, config }).fetch, port: config.statusPort }, ({ port }) => {
+    log.info('main', `Status pages on port ${port}`);
+  })
+  : undefined;
+
 const workers = Promise.all([
   runPoller(db, config, controller.signal),
   runDownloads(db, config, controller.signal),
@@ -34,6 +41,7 @@ function shutdown(): void {
   log.info('main', 'Shutting down');
   controller.abort();
   server.close();
+  status?.close();
   // In-flight downloads and model calls aren't awaited; they restart from scratch next time.
   setTimeout(() => process.exit(0), 2_000).unref();
   void workers.finally(async () => { await db.close().catch(() => {}); process.exit(0); });

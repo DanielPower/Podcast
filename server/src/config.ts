@@ -1,6 +1,8 @@
 /** Settings read from the environment once at startup. */
 export interface Config {
   port: number;
+  /** Port for the status pages. Keep it off the public internet: they have no login. 0 turns them off. */
+  statusPort: number;
   /** Postgres connection string, e.g. postgresql://podcast:secret@postgres:5432/podcast */
   databaseUrl: string;
   mediaDir: string;
@@ -32,6 +34,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const chatUrl = trim(env.CHAT_URL);
   return {
     port: int('PORT', 8080),
+    statusPort: int('STATUS_PORT', 8081),
     databaseUrl: env.DATABASE_URL ?? '',
     mediaDir: env.MEDIA_DIR ?? 'data/media',
     transcribeUrl: trim(env.TRANSCRIBE_URL) || chatUrl,

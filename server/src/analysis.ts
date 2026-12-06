@@ -27,7 +27,7 @@ export const JOB_COLUMNS = `id, audio_path AS path, duration_ms AS "durationMs",
 
 export function claimAnalysis(db: Db): Promise<Job | undefined> {
   return db.get<Job>(`
-    UPDATE episodes SET analysis_status = 'running'
+    UPDATE episodes SET analysis_status = 'running', analysis_stage = 'transcribing', analysis_started_at = ?
     WHERE id = (
       SELECT id FROM episodes
       WHERE analysis_status = 'pending' AND audio_status = 'ready' AND next_attempt_at <= ?
@@ -35,7 +35,7 @@ export function claimAnalysis(db: Db): Promise<Job | undefined> {
       FOR UPDATE SKIP LOCKED
     )
     RETURNING ${JOB_COLUMNS}
-  `, now());
+  `, now(), now());
 }
 
 /** The episode's own chapters: its podcast:chapters JSON if it has one, else chapters embedded in the file. */
@@ -74,6 +74,7 @@ export async function analyseEpisode(db: Db, config: Config, job: Job): Promise<
     `, job.id, config.transcribeModel, JSON.stringify(segments), now());
     log.info('analysis', `Episode ${job.id}: transcribed ${Math.round(durationMs / 60_000)} min in ${Math.round((Date.now() - started) / 1000)} s`);
   }
+  await db.run(`UPDATE episodes SET analysis_stage = 'detecting' WHERE id = ?`, job.id);
   const raw = await detectAds(config, segments, job.description);
   const silences = await detectSilences(job.path);
   const ads = refineAds(raw, silences, durationMs);
@@ -89,8 +90,8 @@ export async function analyseEpisode(db: Db, config: Config, job: Job): Promise<
       INSERT INTO chapters (episode_id, version, json) VALUES (?, 1, ?)
       ON CONFLICT (episode_id) DO UPDATE SET version = chapters.version + 1, json = EXCLUDED.json
     `, job.id, JSON.stringify({ version: '1.2.0', chapters }));
-    await tx.run(`UPDATE episodes SET analysis_status = 'ready', analysis_error = NULL, analysis_version = ?, duration_ms = ? WHERE id = ?`,
-      version, durationMs, job.id);
+    await tx.run(`UPDATE episodes SET analysis_status = 'ready', analysis_stage = NULL, analysis_error = NULL, analysis_version = ?, duration_ms = ?, analysed_at = ?
+      WHERE id = ?`, version, durationMs, now(), job.id);
   });
   return { ads: ads.length };
 }
@@ -102,7 +103,7 @@ export async function runAnalysisJob(db: Db, config: Config, job: Job): Promise<
   } catch (error) {
     const attempts = job.attempts + 1;
     const message = error instanceof Error ? error.message : String(error);
-    await db.run('UPDATE episodes SET analysis_status = ?, analysis_error = ?, analysis_attempts = ?, next_attempt_at = ? WHERE id = ?',
+    await db.run('UPDATE episodes SET analysis_status = ?, analysis_stage = NULL, analysis_error = ?, analysis_attempts = ?, next_attempt_at = ? WHERE id = ?',
       attempts >= MAX_ATTEMPTS ? 'failed' : 'pending', message, attempts, now() + backoff(attempts), job.id);
     log.warn('analysis', `Episode ${job.id} attempt ${attempts} failed: ${message}`);
   }

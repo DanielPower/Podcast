@@ -156,6 +156,14 @@ const MIGRATIONS: string[] = [
     json TEXT NOT NULL
   );
   `,
+  // For the status page: what a running analysis is doing, and when each step started and ended.
+  `
+  ALTER TABLE episodes ADD COLUMN analysis_stage TEXT;
+  ALTER TABLE episodes ADD COLUMN download_started_at BIGINT;
+  ALTER TABLE episodes ADD COLUMN analysis_started_at BIGINT;
+  ALTER TABLE episodes ADD COLUMN analysed_at BIGINT;
+  CREATE INDEX episodes_analysed_at ON episodes (analysed_at);
+  `,
 ];
 
 /** Any number, so two servers starting at once don't both migrate. */

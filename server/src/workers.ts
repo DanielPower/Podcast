@@ -36,7 +36,7 @@ export function runAnalysis(db: Db, config: Config, signal: AbortSignal): Promis
 /** Jobs left mid-way by a crash or restart go back to waiting. */
 export async function resetInterrupted(db: Db): Promise<void> {
   await db.run(`UPDATE episodes SET audio_status = 'pending' WHERE audio_status = 'downloading'`);
-  await db.run(`UPDATE episodes SET analysis_status = 'pending' WHERE analysis_status = 'running'`);
+  await db.run(`UPDATE episodes SET analysis_status = 'pending', analysis_stage = NULL WHERE analysis_status = 'running'`);
 }
 
 /**
