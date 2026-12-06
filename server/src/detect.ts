@@ -9,10 +9,12 @@ export interface DetectedAd {
 }
 
 /** Bump when the prompt or parsing changes, so older results can be told apart and re-run. */
-export const PROMPT_VERSION = 1;
+export const PROMPT_VERSION = 2;
 
-const WINDOW_MS = 20 * 60_000;
-const WINDOW_OVERLAP_MS = 2 * 60_000;
+// Long windows give the model the whole ad break and what's around it. An hour of transcript is
+// roughly 15k tokens, well within the context of the models this runs against.
+const WINDOW_MS = 60 * 60_000;
+const WINDOW_OVERLAP_MS = 3 * 60_000;
 
 const SYSTEM_PROMPT = `You find advertising in podcast transcripts.
 
@@ -111,7 +113,8 @@ async function ask(config: Config, user: string): Promise<string> {
     signal: AbortSignal.timeout(15 * 60_000),
     body: JSON.stringify({
       model: config.chatModel,
-      temperature: 0,
+      // No temperature: sampling is left to the model server's settings (Qwen's recommended ones
+      // in llama-swap), since thinking models loop at temperature 0.
       messages: [{ role: 'system', content: SYSTEM_PROMPT }, { role: 'user', content: user }],
       response_format: { type: 'json_schema', json_schema: { name: 'ads', schema: RESPONSE_SCHEMA } },
     }),

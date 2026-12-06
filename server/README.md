@@ -8,17 +8,51 @@ Node 26 runs the TypeScript directly; there's no build step. ffmpeg and ffprobe 
 
 ## Running
 
-```sh
-docker run -d --name podcast-server -p 8080:8080 -v podcast-data:/data \
-  -e CHAT_URL=http://llama-swap:8080/v1 -e CHAT_MODEL=qwen3-14b \
-  -e TRANSCRIBE_URL=http://llama-swap:8080/v1 -e TRANSCRIBE_MODEL=whisper-large-v3-turbo \
-  ghcr.io/danielpower/podcast-server:latest
+On the homelab (DanielPower/homelab), this goes in `podcast-server/compose.yml` beside the other
+stacks. It joins the `proxy` network, which is where Traefik and llama-swap already are, so it
+reaches the models at `http://llama-swap:8080/v1` without going through `llm.bit.vet`. The models
+are the ones `llama-swap/config.yaml` keeps loaded: `qwen4-35b-a3b` for chat and `whisper-v3-large`
+(whisper.cpp's server, which returns `verbose_json` segments) for transcription.
 
+```yaml
+services:
+    podcast-server:
+        image: ghcr.io/danielpower/podcast-server:latest
+        container_name: podcast-server
+        restart: unless-stopped
+        environment:
+            CHAT_URL: http://llama-swap:8080/v1
+            CHAT_MODEL: qwen4-35b-a3b
+            TRANSCRIBE_URL: http://llama-swap:8080/v1
+            TRANSCRIBE_MODEL: whisper-v3-large
+        volumes:
+            - ./data:/data
+        labels:
+            - "traefik.enable=true"
+            - "traefik.http.routers.podcast-server.rule=Host(`podcast.example.com`)"
+            - "traefik.http.routers.podcast-server.entrypoints=websecure"
+            - "traefik.http.routers.podcast-server.tls.certresolver=cloudflare"
+            - "traefik.http.services.podcast-server.loadbalancer.server.port=8080"
+        networks:
+            - proxy
+networks:
+    proxy:
+        external: true
+```
+
+The app talks to it from anywhere, so it goes on a public domain (the `cloudflare` resolver, no
+`private-only`), like libby.bot. No compression middleware: the audio is already compressed and is
+served with Range requests. Then:
+
+```sh
 docker exec podcast-server node src/admin.ts user:create daniel   # prints the API token once
 ```
 
-Put it behind HTTPS (a reverse proxy) before exposing it. The app's release build gets the public
-URL from the `SPONSOR_SERVER_URL` Actions variable; the token is entered in the app's Settings.
+The app's builds get the public URL from the `SPONSOR_SERVER_URL` Actions variable; the token is
+entered in the app's Settings.
+
+Sampling (temperature and so on) is left to llama-swap's model settings. Each request sends up to an
+hour of transcript (about 15k tokens).
 
 | Variable | Default | |
 | --- | --- | --- |

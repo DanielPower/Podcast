@@ -35,7 +35,9 @@ test('model replies are mapped from line numbers to times, clamped to the window
 
 test('transcript windows overlap', () => {
   const segments = Array.from({ length: 50 }, (_, i) => ({ startMs: i * 60_000, endMs: i * 60_000 + 59_000, text: '' }));
-  assert.deepEqual(windows(segments), [[0, 20], [18, 38], [36, 50]]);
+  assert.deepEqual(windows(segments, 20 * 60_000, 2 * 60_000), [[0, 20], [18, 38], [36, 50]]);
+  // The default hour-long window takes a 50-minute episode in one go.
+  assert.deepEqual(windows(segments), [[0, 50]]);
 });
 
 test('silencedetect output is parsed', () => {
