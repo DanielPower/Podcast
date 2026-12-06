@@ -224,15 +224,24 @@ fun PaperChip(
 
 /** An on/off switch with square corners: accent when on, the track colour when off. */
 @Composable
-fun PaperSwitch(checked: Boolean, onCheckedChange: (Boolean) -> Unit, modifier: Modifier = Modifier) {
+fun PaperSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
     val colors = MaterialTheme.colorScheme
-    val track = if (checked) colors.primary else colors.onSurfaceVariant
+    val track = when {
+        !enabled -> colors.outlineVariant
+        checked -> colors.primary
+        else -> colors.onSurfaceVariant
+    }
     Box(
         modifier
             .size(width = 48.dp, height = 28.dp)
             .clip(PaperShape)
             .background(track)
-            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
             .padding(4.dp),
         contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
     ) {

@@ -168,10 +168,26 @@ private fun Palette.toColorScheme(): ColorScheme {
 
 /** The colours Material's scheme has no slot for. Read them as `MaterialTheme.podcastColors`. */
 @Immutable
-data class PodcastColors(val done: Color, val track: Color, val raised: Color)
+data class PodcastColors(
+    val done: Color,
+    val track: Color,
+    val raised: Color,
+    /** Sponsor segments on the seek bar before they're played; [Palette.progress] once played. */
+    val adTrack: Color,
+    val adPlayed: Color,
+)
+
+/** Sponsor ochre: clearly apart from the plain track in every scheme, light or dark. */
+private fun Palette.podcastColors() = PodcastColors(
+    done = done,
+    track = track,
+    raised = raised,
+    adTrack = if (dark) Color(0xFF7A6128) else Color(0xFFC9A14A),
+    adPlayed = progress,
+)
 
 private val LocalPodcastColors = staticCompositionLocalOf {
-    Scheme.WASHI.palette(false).let { PodcastColors(it.done, it.track, it.raised) }
+    Scheme.WASHI.palette(false).podcastColors()
 }
 
 val MaterialTheme.podcastColors: PodcastColors
@@ -222,7 +238,7 @@ fun ThemeMode.isDark(): Boolean = when (this) {
 @Composable
 fun PodcastTheme(scheme: Scheme, dark: Boolean, content: @Composable () -> Unit) {
     val palette = scheme.palette(dark)
-    CompositionLocalProvider(LocalPodcastColors provides PodcastColors(palette.done, palette.track, palette.raised)) {
+    CompositionLocalProvider(LocalPodcastColors provides palette.podcastColors()) {
         MaterialTheme(
             colorScheme = palette.toColorScheme(),
             typography = AppTypography,

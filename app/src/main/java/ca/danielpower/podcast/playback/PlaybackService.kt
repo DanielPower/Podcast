@@ -42,7 +42,11 @@ import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -97,6 +101,17 @@ class PlaybackService : MediaLibraryService() {
     private val currentEpisodeId: Long?
         get() = player.currentMediaItem?.mediaId?.toLongOrNull()
 
+    // Sponsor skipping. The loaded episode's sponsor chapters, kept up to date as they arrive.
+    private val loadedEpisodeId = MutableStateFlow<Long?>(null)
+    private var ads: List<AdRange> = emptyList()
+    /** A sponsor the listener chose to hear, by seeking into it or undoing its skip. */
+    private var allowedAd: AdRange? = null
+    /** Set around the player's own seeks, so they aren't taken for the listener's. */
+    private var ownSeek = false
+    /** Set around skip forward/back, which shouldn't count as choosing to hear a sponsor. */
+    private var stepping = false
+
+    @kotlin.OptIn(ExperimentalCoroutinesApi::class)
     override fun onCreate() {
         super.onCreate()
         silenceSkipper = AdjustableSilenceSkipper(settings.current.silenceKeepMs)
@@ -115,6 +130,25 @@ class PlaybackService : MediaLibraryService() {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) saveDuration()
                 if (playbackState == Player.STATE_ENDED) onEpisodeEnded()
+            }
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                val id = mediaItem?.mediaId?.toLongOrNull()
+                // Another episode's sponsors mustn't apply while this one's chapters load.
+                if (id != loadedEpisodeId.value) ads = emptyList()
+                loadedEpisodeId.value = id
+                allowedAd = null
+            }
+
+            override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+                if (reason != Player.DISCONTINUITY_REASON_SEEK) return
+                if (ownSeek || stepping) {
+                    ownSeek = false
+                    stepping = false
+                    return
+                }
+                // Seeking into a sponsor, from the seek bar, a chapter or Undo, means wanting to hear it.
+                allowedAd = ads.firstOrNull { newPosition.positionMs >= it.startMs && newPosition.positionMs < it.endMs }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -159,6 +193,17 @@ class PlaybackService : MediaLibraryService() {
         scope.launch {
             // Speed and skip silence live in Settings; Now Playing changes them there.
             settings.settings.collect { applyAudioSettings(it) }
+        }
+        scope.launch {
+            loadedEpisodeId
+                .flatMapLatest { id -> if (id == null) emptyFlow() else repository.observeChapters(id) }
+                .collect { chapters -> ads = adRanges(chapters, Long.MAX_VALUE) }
+        }
+        scope.launch {
+            while (true) {
+                delay(250)
+                if (player.isPlaying && ads.isNotEmpty() && settings.current.skipSponsors) skipSponsorIfIn()
+            }
         }
         scope.launch {
             while (true) {
@@ -236,6 +281,25 @@ class PlaybackService : MediaLibraryService() {
         scope.launch { repository.markFinished(id) }
     }
 
+    /** Jumps past the sponsor playing now, unless the listener chose to hear it. */
+    private fun skipSponsorIfIn() {
+        val position = player.currentPosition
+        val allowed = allowedAd
+        if (allowed != null && (position < allowed.startMs || position >= allowed.endMs)) allowedAd = null
+        // Not in the last second of one: a seek there would gain nothing.
+        val ad = ads.firstOrNull { position >= it.startMs && position < it.endMs - 1_000 } ?: return
+        if (ad == allowedAd) return
+        val id = currentEpisodeId ?: return
+        val duration = player.duration
+        val end = if (duration != C.TIME_UNSET && duration > 0) ad.endMs.coerceAtMost(duration) else ad.endMs
+        if (end == Long.MAX_VALUE) return
+        ownSeek = true
+        player.seekTo(end)
+        val savedMs = ((end - position) / exoPlayer.playbackParameters.speed).toLong()
+        writes.launch { repository.recordSponsorSkip(id, savedMs) }
+        SponsorSkips.report(SponsorSkip(id, ad, savedMs))
+    }
+
     private fun customLayout(): ImmutableList<CommandButton> =
         if (inCar) ImmutableList.of(SKIP_EPISODE_BUTTON) else ImmutableList.of()
 
@@ -301,9 +365,13 @@ class PlaybackService : MediaLibraryService() {
         override fun getSeekBackIncrement(): Long = settings.current.skipBackSeconds * 1000L
         override fun getSeekForwardIncrement(): Long = settings.current.skipForwardSeconds * 1000L
 
-        override fun seekBack() = seekTo((currentPosition - seekBackIncrement).coerceAtLeast(0))
+        override fun seekBack() {
+            stepping = true
+            seekTo((currentPosition - seekBackIncrement).coerceAtLeast(0))
+        }
 
         override fun seekForward() {
+            stepping = true
             val target = currentPosition + seekForwardIncrement
             val length = duration
             seekTo(if (length != C.TIME_UNSET) target.coerceAtMost(length) else target)

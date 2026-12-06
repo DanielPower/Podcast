@@ -17,6 +17,10 @@ android {
         val buildNumber = System.getenv("VERSION_CODE")?.toInt() ?: 1
         versionCode = buildNumber
         versionName = "0.1.$buildNumber"
+        // The sponsor server (server/ in this repo). CI passes the SPONSOR_SERVER_URL Actions
+        // variable; without one, the app has no sponsor skipping and hides its settings.
+        val sponsorServer = (System.getenv("SPONSOR_SERVER_URL") ?: "").trim().trimEnd('/')
+        buildConfigField("String", "SPONSOR_SERVER_URL", "\"$sponsorServer\"")
     }
 
     // A fixed debug key, committed on purpose: CI would otherwise make a new one each run, and a
@@ -62,6 +66,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 

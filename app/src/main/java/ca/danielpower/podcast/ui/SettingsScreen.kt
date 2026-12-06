@@ -131,6 +131,11 @@ fun SettingsScreen(
                 picker = Picker.KEEP
             }
 
+            SponsorSettings(
+                skipSponsors = settings.skipSponsors,
+                onSkipSponsors = { on -> onChange { it.copy(skipSponsors = on) } },
+            )
+
             SettingsSection("Subscriptions")
             SettingRow(
                 "Import from OPML",
@@ -213,7 +218,7 @@ private fun keepLabel(days: Int): String = when (days) {
 }
 
 @Composable
-private fun SettingsSection(title: String) {
+internal fun SettingsSection(title: String) {
     HorizontalDivider(
         Modifier.padding(horizontal = SideMargin).padding(top = 8.dp),
         color = MaterialTheme.colorScheme.outlineVariant,

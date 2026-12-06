@@ -11,7 +11,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import org.json.JSONArray
 import org.json.JSONObject
 
-@Database(entities = [Podcast::class, Episode::class, Chapter::class, DailyStats::class], version = 9)
+@Database(entities = [Podcast::class, Episode::class, Chapter::class, DailyStats::class], version = 10)
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun podcastDao(): PodcastDao
@@ -23,7 +23,7 @@ abstract class AppDatabase : RoomDatabase() {
             Room.databaseBuilder(context, AppDatabase::class.java, "podcast.db")
                 // Version 1 shipped only in pre-release test builds, with more than one schema.
                 .fallbackToDestructiveMigrationFrom(1)
-                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
+                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
                 .build()
     }
 }
@@ -93,7 +93,25 @@ private val MIGRATION_8_9 = object : Migration(8, 9) {
     }
 }
 
+/** Adds sponsor skipping: the server's view of each episode, ad chapters and time saved by skipping them. */
+private val MIGRATION_9_10 = object : Migration(9, 10) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE episodes ADD COLUMN sponsorStatus TEXT NOT NULL DEFAULT 'NONE'")
+        db.execSQL("ALTER TABLE episodes ADD COLUMN serverEpisodeId INTEGER")
+        db.execSQL("ALTER TABLE episodes ADD COLUMN serverRequestedAt INTEGER")
+        db.execSQL("ALTER TABLE chapters ADD COLUMN isAd INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE daily_stats ADD COLUMN sponsorSavedMs INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
 class Converters {
+    @TypeConverter
+    fun fromSponsorStatus(status: SponsorStatus): String = status.name
+
+    @TypeConverter
+    fun toSponsorStatus(value: String): SponsorStatus =
+        SponsorStatus.entries.firstOrNull { it.name == value } ?: SponsorStatus.NONE
+
     @TypeConverter
     fun fromDownloadState(state: DownloadState): String = state.name
 

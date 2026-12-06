@@ -34,6 +34,8 @@ data class AppSettings(
     /** Shorten pauses: any silence longer than [silenceKeepMs] is cut down to that length. */
     val skipSilence: Boolean = false,
     val silenceKeepMs: Int = 200,
+    /** Skip chapters the sponsor server marked as sponsor reads. */
+    val skipSponsors: Boolean = true,
     /** Download new episodes as soon as a refresh finds them (they then join the queue). */
     val autoDownload: Boolean = true,
     val wifiOnly: Boolean = false,
@@ -72,6 +74,7 @@ class SettingsStore(context: Context) {
             .putString(KEY_SPEED_PRESETS, next.speedPresets.joinToString(","))
             .putBoolean(KEY_SKIP_SILENCE, next.skipSilence)
             .putInt(KEY_SILENCE_KEEP, next.silenceKeepMs)
+            .putBoolean(KEY_SKIP_SPONSORS, next.skipSponsors)
             .apply()
         state.value = next
     }
@@ -92,6 +95,7 @@ class SettingsStore(context: Context) {
                 ?: defaults.speedPresets,
             skipSilence = prefs.getBoolean(KEY_SKIP_SILENCE, defaults.skipSilence),
             silenceKeepMs = prefs.getInt(KEY_SILENCE_KEEP, defaults.silenceKeepMs),
+            skipSponsors = prefs.getBoolean(KEY_SKIP_SPONSORS, defaults.skipSponsors),
         )
     }
 
@@ -110,5 +114,6 @@ class SettingsStore(context: Context) {
         const val KEY_SPEED_PRESETS = "speed_presets"
         const val KEY_SKIP_SILENCE = "skip_silence"
         const val KEY_SILENCE_KEEP = "silence_keep_ms"
+        const val KEY_SKIP_SPONSORS = "skip_sponsors"
     }
 }

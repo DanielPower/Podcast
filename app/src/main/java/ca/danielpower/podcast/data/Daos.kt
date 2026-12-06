@@ -102,7 +102,7 @@ private const val EPISODE_LIST_ITEM = """
     SELECT e.id, e.podcastId, e.guid, e.title, NULL AS description, e.audioUrl, e.publishedAt, e.durationMs,
     e.artworkUrl, e.downloadState, e.localPath, e.downloadedBytes, e.downloadTotalBytes, e.positionMs, e.played,
     e.queuePosition, e.removedFromQueueAt, e.link, e.seasonNumber, e.episodeNumber, e.chaptersUrl,
-    e.chaptersLoaded, e.lastPlayedAt, p.id AS podcast_id, p.title AS podcast_title, p.artworkUrl AS podcast_artworkUrl
+    e.chaptersLoaded, e.lastPlayedAt, e.sponsorStatus, e.serverEpisodeId, e.serverRequestedAt, p.id AS podcast_id, p.title AS podcast_title, p.artworkUrl AS podcast_artworkUrl
     FROM episodes e JOIN podcasts p ON p.id = e.podcastId
 """
 
@@ -312,6 +312,26 @@ abstract class EpisodeDao {
         }
     }
 
+    @Query("UPDATE episodes SET sponsorStatus = :status, serverEpisodeId = COALESCE(:serverId, serverEpisodeId) WHERE id = :id")
+    abstract suspend fun setSponsorStatus(id: Long, status: SponsorStatus, serverId: Long?)
+
+    /** Notes when the server was first asked for the episode; later calls keep the first time. */
+    @Query("UPDATE episodes SET serverRequestedAt = COALESCE(serverRequestedAt, :now) WHERE id = :id")
+    abstract suspend fun markServerRequested(id: Long, now: Long)
+
+    @Query("UPDATE episodes SET sponsorStatus = 'NONE', serverEpisodeId = NULL, serverRequestedAt = NULL WHERE id = :id")
+    abstract suspend fun clearSponsor(id: Long)
+
+    /** Downloaded from the server, with sponsor chapters still to come. */
+    @Query("SELECT * FROM episodes WHERE sponsorStatus = 'CHECKING' AND serverEpisodeId IS NOT NULL")
+    abstract suspend fun getCheckingSponsors(): List<Episode>
+
+    @Query("SELECT COUNT(*) FROM episodes WHERE sponsorStatus = 'WAITING'")
+    abstract fun observeWaitingForServer(): Flow<Int>
+
+    @Query("SELECT * FROM chapters WHERE episodeId = :episodeId ORDER BY startMs")
+    abstract suspend fun getChapters(episodeId: Long): List<Chapter>
+
     @Query("SELECT * FROM chapters WHERE episodeId = :episodeId ORDER BY startMs")
     abstract fun observeChapters(episodeId: Long): Flow<List<Chapter>>
 
@@ -337,7 +357,8 @@ abstract class StatsDao {
     /** Each podcast's totals for the days from [fromDay] to [toDay], inclusive. */
     @Query(
         """SELECT s.podcastId, p.title, p.artworkUrl, SUM(s.listenedMs) AS listenedMs,
-        SUM(s.silenceSavedMs) AS silenceSavedMs, SUM(s.finished) AS finished, SUM(s.downloadedBytes) AS downloadedBytes
+        SUM(s.silenceSavedMs) AS silenceSavedMs, SUM(s.finished) AS finished, SUM(s.downloadedBytes) AS downloadedBytes,
+        SUM(s.sponsorSavedMs) AS sponsorSavedMs
         FROM daily_stats s LEFT JOIN podcasts p ON p.id = s.podcastId
         WHERE s.day BETWEEN :fromDay AND :toDay GROUP BY s.podcastId""",
     )
@@ -347,15 +368,16 @@ abstract class StatsDao {
     @Query("SELECT MIN(day) FROM daily_stats")
     abstract fun observeFirstDay(): Flow<Long?>
 
-    @Query("INSERT OR IGNORE INTO daily_stats (day, podcastId, listenedMs, silenceSavedMs, finished, downloadedBytes) VALUES (:day, :podcastId, 0, 0, 0, 0)")
+    @Query("INSERT OR IGNORE INTO daily_stats (day, podcastId, listenedMs, silenceSavedMs, finished, downloadedBytes, sponsorSavedMs) VALUES (:day, :podcastId, 0, 0, 0, 0, 0)")
     abstract suspend fun ensureRow(day: Long, podcastId: Long)
 
     @Query(
         """UPDATE daily_stats SET listenedMs = listenedMs + :listenedMs, silenceSavedMs = silenceSavedMs + :silenceSavedMs,
-        finished = finished + :finished, downloadedBytes = downloadedBytes + :downloadedBytes
+        finished = finished + :finished, downloadedBytes = downloadedBytes + :downloadedBytes,
+        sponsorSavedMs = sponsorSavedMs + :sponsorSavedMs
         WHERE day = :day AND podcastId = :podcastId""",
     )
-    abstract suspend fun addTo(day: Long, podcastId: Long, listenedMs: Long, silenceSavedMs: Long, finished: Int, downloadedBytes: Long)
+    abstract suspend fun addTo(day: Long, podcastId: Long, listenedMs: Long, silenceSavedMs: Long, finished: Int, downloadedBytes: Long, sponsorSavedMs: Long)
 
     /** Adds to the podcast's numbers for the day. */
     @Transaction
@@ -366,8 +388,9 @@ abstract class StatsDao {
         silenceSavedMs: Long = 0,
         finished: Int = 0,
         downloadedBytes: Long = 0,
+        sponsorSavedMs: Long = 0,
     ) {
         ensureRow(day, podcastId)
-        addTo(day, podcastId, listenedMs, silenceSavedMs, finished, downloadedBytes)
+        addTo(day, podcastId, listenedMs, silenceSavedMs, finished, downloadedBytes, sponsorSavedMs)
     }
 }

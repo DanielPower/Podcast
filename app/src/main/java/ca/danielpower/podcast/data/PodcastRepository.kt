@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import ca.danielpower.podcast.work.Downloads
+import ca.danielpower.podcast.work.SponsorCheck
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -29,6 +30,16 @@ import java.util.concurrent.TimeUnit
 
 data class RefreshResult(val newEpisodes: Int, val failedFeeds: Int, val feeds: Int)
 
+/** Where an episode's audio should come from, according to the sponsor server. */
+sealed interface ServerAudio {
+    /** The server has it: download [path] from there. */
+    data class Ready(val path: String, val serverId: Long, val chaptersPath: String?, val analysisFailed: Boolean) : ServerAudio
+    /** The server is still fetching it; ask again in a while. */
+    data object Wait : ServerAudio
+    /** The server can't get it. */
+    data object Failed : ServerAudio
+}
+
 /** Progress of importing subscriptions from an OPML file. */
 data class OpmlImport(
     /** The file is still being read, so [total] isn't known yet. */
@@ -48,6 +59,7 @@ class PodcastRepository(
     private val db: AppDatabase,
     private val client: OkHttpClient,
     private val settings: SettingsStore,
+    val sponsorServer: SponsorServer,
 ) {
     private val podcasts = db.podcastDao()
     private val episodes = db.episodeDao()
@@ -135,6 +147,7 @@ class PodcastRepository(
         val podcast = podcasts.get(podcastId) ?: return
         if (podcast.subscribed) return
         podcasts.setSubscribed(podcastId, true, System.currentTimeMillis())
+        syncSubscriptionsSoon()
         if (catchUp) return startCatchingUp(podcastId)
         val newest = episodes.getForPodcast(podcastId).maxByOrNull { it.publishedAt } ?: return
         if (!newest.played && newest.queuePosition == null && newest.downloadState != DownloadState.DOWNLOADED) {
@@ -160,6 +173,7 @@ class PodcastRepository(
         }
         podcasts.setSubscribed(podcastId, false, now)
         podcasts.setCatchUp(podcastId, null)
+        syncSubscriptionsSoon()
     }
 
     /**
@@ -290,6 +304,7 @@ class PodcastRepository(
                 }
                 _opmlImport.value = progress
             }
+            syncSubscriptionsSoon()
         }
     }
 
@@ -367,6 +382,128 @@ class PodcastRepository(
             val episode = byGuid[item.guid] ?: continue
             if (episode.chaptersLoaded) continue
             episodes.replaceChapters(episode.id, item.inlineChapters.map { it.toEntity(episode.id) })
+        }
+    }
+
+    // Sponsor server.
+
+    fun observeWaitingForServer() = episodes.observeWaitingForServer()
+
+    /** Checks a token with the server and, if it's good, keeps it and sends the subscriptions. */
+    suspend fun connectSponsorServer(token: String) {
+        sponsorServer.connect(token)
+        // The token is good; a failed first sync is retried with the next refresh.
+        syncSponsorServer()
+    }
+
+    /** Forgets the token. Episodes waiting on the server download from their feeds instead. */
+    suspend fun disconnectSponsorServer() {
+        sponsorServer.disconnect()
+        for (id in episodes.getWaitingDownloads()) Downloads.enqueue(context, id, replace = true)
+    }
+
+    /** Sends the subscriptions to the server in the background, if there is one. */
+    private fun syncSubscriptionsSoon() {
+        if (!sponsorServer.enabled) return
+        appScope.launch {
+            try {
+                syncSubscriptions()
+            } catch (e: Exception) {
+                Log.w(TAG, "Couldn't send subscriptions to the sponsor server", e)
+            }
+        }
+    }
+
+    private suspend fun syncSubscriptions() {
+        sponsorServer.syncSubscriptions(podcasts.getSubscribed().map { it.feedUrl })
+    }
+
+    /**
+     * Run with each refresh: sends the subscriptions and picks up sponsor chapters that are ready.
+     * Errors are logged, not thrown, so a server that's down doesn't fail the refresh.
+     */
+    suspend fun syncSponsorServer() {
+        if (!sponsorServer.enabled) return
+        try {
+            syncSubscriptions()
+            if (checkSponsors()) SponsorCheck.schedule(context)
+        } catch (e: Exception) {
+            Log.w(TAG, "Sponsor server sync failed", e)
+        }
+    }
+
+    /** Asks the server for an episode's audio, for [ca.danielpower.podcast.work.DownloadWorker]. */
+    suspend fun serverAudio(episode: Episode): ServerAudio {
+        val podcast = podcasts.get(episode.podcastId) ?: return ServerAudio.Failed
+        val now = System.currentTimeMillis()
+        episodes.markServerRequested(episode.id, now)
+        val waitingSince = episode.serverRequestedAt ?: now
+        val result = try {
+            sponsorServer.request(podcast.feedUrl, episode.guid)
+        } catch (e: UnauthorizedException) {
+            return ServerAudio.Failed
+        } catch (e: IOException) {
+            // Server down or unreachable: keep waiting, for a while.
+            return if (now - waitingSince > SERVER_GIVE_UP_MS) ServerAudio.Failed else ServerAudio.Wait
+        }
+        return when {
+            result == null || result.failed || result.id == null -> ServerAudio.Failed
+            result.audioReady -> ServerAudio.Ready(result.audioPath!!, result.id, result.chaptersPath, result.analysisFailed)
+            now - waitingSince > SERVER_GIVE_UP_MS -> ServerAudio.Failed
+            else -> ServerAudio.Wait
+        }
+    }
+
+    suspend fun setSponsorStatus(episodeId: Long, status: SponsorStatus, serverId: Long? = null) =
+        episodes.setSponsorStatus(episodeId, status, serverId)
+
+    suspend fun clearSponsor(episodeId: Long) = episodes.clearSponsor(episodeId)
+
+    /** Replaces the episode's chapters with the server's, which mark the sponsors. */
+    suspend fun loadServerChapters(episodeId: Long, path: String) {
+        val chapters = sponsorServer.chapters(path)
+            .distinctBy { it.startMs }
+            .map { Chapter(episodeId, it.startMs, it.title, it.url, it.imageUrl, isAd = it.isAd) }
+        episodes.replaceChapters(episodeId, chapters)
+        episodes.setSponsorStatus(episodeId, SponsorStatus.READY, null)
+    }
+
+    /**
+     * Picks up sponsor chapters for episodes downloaded from the server while it was still looking.
+     * Returns whether any are still being checked.
+     */
+    suspend fun checkSponsors(): Boolean {
+        val checking = episodes.getCheckingSponsors()
+        if (checking.isEmpty()) return false
+        val feeds = checking.map { it.podcastId }.distinct().associateWith { podcasts.get(it)?.feedUrl }
+        val items = checking.mapNotNull { e -> feeds[e.podcastId]?.let { it to e.guid } }
+        val results = sponsorServer.lookup(items).associateBy { it.id }
+        val now = System.currentTimeMillis()
+        var stillChecking = false
+        for (episode in checking) {
+            val result = results[episode.serverEpisodeId]
+            when {
+                result?.chaptersPath != null -> loadServerChapters(episode.id, result.chaptersPath)
+                result == null || result.analysisFailed || now - (episode.serverRequestedAt ?: now) > CHECK_GIVE_UP_MS ->
+                    episodes.setSponsorStatus(episode.id, SponsorStatus.UNCHECKED, null)
+                else -> stillChecking = true
+            }
+        }
+        return stillChecking
+    }
+
+    /** After a download from the server: sponsor chapters now if they're ready, else check back later. */
+    suspend fun afterServerDownload(episodeId: Long, audio: ServerAudio.Ready) {
+        when {
+            audio.chaptersPath != null -> try {
+                loadServerChapters(episodeId, audio.chaptersPath)
+            } catch (e: Exception) {
+                Log.w(TAG, "Couldn't load sponsor chapters", e)
+                episodes.setSponsorStatus(episodeId, SponsorStatus.CHECKING, null)
+                SponsorCheck.schedule(context)
+            }
+            audio.analysisFailed -> episodes.setSponsorStatus(episodeId, SponsorStatus.UNCHECKED, null)
+            else -> SponsorCheck.schedule(context)
         }
     }
 
@@ -529,6 +666,16 @@ class PodcastRepository(
         stats.add(today(), episode.podcastId, listenedMs = listenedMs, silenceSavedMs = silenceSavedMs)
     }
 
+    /**
+     * Adds real time saved by skipping a sponsor (after playback speed) to the day's statistics. An
+     * undone skip passes the same time negated.
+     */
+    suspend fun recordSponsorSkip(episodeId: Long, savedMs: Long) {
+        if (savedMs == 0L) return
+        val episode = episodes.get(episodeId) ?: return
+        stats.add(today(), episode.podcastId, sponsorSavedMs = savedMs)
+    }
+
     private fun today() = LocalDate.now().toEpochDay()
 
     // Download bookkeeping, used by DownloadWorker.
@@ -619,6 +766,12 @@ class PodcastRepository(
 
         /** How many of a binge's episodes are kept downloaded: the one playing and the next two. */
         private const val BINGE_DOWNLOADS = 3
+
+        /** How long to wait for the sponsor server to fetch an episode before giving up on it. */
+        private const val SERVER_GIVE_UP_MS = 12 * 60 * 60 * 1000L
+
+        /** How long to keep checking for an episode's sponsor chapters after its download. */
+        private const val CHECK_GIVE_UP_MS = 24 * 60 * 60 * 1000L
         private val REVALIDATE = CacheControl.Builder().maxAge(0, TimeUnit.SECONDS).build()
     }
 }

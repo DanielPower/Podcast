@@ -4,6 +4,7 @@ import android.app.Application
 import ca.danielpower.podcast.data.AppDatabase
 import ca.danielpower.podcast.data.PodcastRepository
 import ca.danielpower.podcast.data.SettingsStore
+import ca.danielpower.podcast.data.SponsorServer
 import ca.danielpower.podcast.work.Refresh
 import coil.ImageLoader
 import coil.ImageLoaderFactory
@@ -25,7 +26,7 @@ class PodcastApp : Application(), ImageLoaderFactory {
             .readTimeout(60, TimeUnit.SECONDS)
             .build()
         settings = SettingsStore(this)
-        repository = PodcastRepository(this, AppDatabase.create(this), client, settings)
+        repository = PodcastRepository(this, AppDatabase.create(this), client, settings, SponsorServer(this, client))
         Refresh.schedulePeriodic(this)
     }
 
