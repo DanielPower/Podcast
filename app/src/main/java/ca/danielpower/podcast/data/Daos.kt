@@ -164,9 +164,9 @@ abstract class EpisodeDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     abstract suspend fun insertAll(episodes: List<Episode>): List<Long>
 
-    /** The files of every downloaded episode. */
-    @Query("SELECT localPath FROM episodes WHERE localPath IS NOT NULL")
-    abstract fun observeLocalPaths(): Flow<List<String>>
+    /** Every episode downloaded to the phone. */
+    @Query("$EPISODE_LIST_ITEM WHERE e.localPath IS NOT NULL")
+    abstract fun observeDownloads(): Flow<List<EpisodeWithPodcast>>
 
     @Query("SELECT MAX(queuePosition) FROM episodes")
     abstract suspend fun maxQueuePosition(): Long?

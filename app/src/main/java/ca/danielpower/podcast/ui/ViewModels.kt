@@ -23,6 +23,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
@@ -49,6 +50,7 @@ val AppViewModelFactory: ViewModelProvider.Factory = viewModelFactory {
     initializer { PodcastsViewModel(repository()) }
     initializer { HistoryViewModel(repository()) }
     initializer { StatisticsViewModel(repository()) }
+    initializer { DownloadsViewModel(repository()) }
     initializer { EpisodeViewModel(repository(), createSavedStateHandle()) }
     initializer { PodcastDetailViewModel(repository(), createSavedStateHandle()) }
 }
@@ -73,6 +75,45 @@ class QueueViewModel(private val repository: PodcastRepository) : ViewModel() {
     fun exitBinge() = viewModelScope.launch { repository.exitBinge() }
 }
 
+/**
+ * The Downloads page. Deleting hides the episodes at once; ones out of the queue are only deleted
+ * once the Undo snackbar has gone, or the page closes.
+ */
+class DownloadsViewModel(private val repository: PodcastRepository) : ViewModel() {
+    private val hidden = MutableStateFlow<Set<Long>>(emptySet())
+    private val pending = mutableSetOf<Long>()
+
+    val downloads: StateFlow<List<DownloadedEpisode>?> = combine(repository.observeDownloadedEpisodes(), hidden) { list, hide ->
+        list.filter { it.item.episode.id !in hide }
+    }.stateIn(this, null)
+
+    /** Deletes now (after the user confirmed, for episodes in the queue). */
+    fun delete(ids: Set<Long>) {
+        hidden.update { it + ids }
+        repository.deleteDownloadsInBackground(ids).invokeOnCompletion { hidden.update { it - ids } }
+    }
+
+    /** Hides the episodes until [commit] deletes them or [undo] brings them back. */
+    fun deleteLater(ids: Set<Long>) {
+        pending += ids
+        hidden.update { it + ids }
+    }
+
+    fun undo(ids: Set<Long>) {
+        pending -= ids
+        hidden.update { it - ids }
+    }
+
+    fun commit(ids: Set<Long>) {
+        val toDelete = ids.filter { pending.remove(it) }.toSet()
+        if (toDelete.isNotEmpty()) delete(toDelete)
+    }
+
+    override fun onCleared() {
+        if (pending.isNotEmpty()) repository.deleteDownloadsInBackground(pending.toSet())
+    }
+}
+
 class HistoryViewModel(private val repository: PodcastRepository) : ViewModel() {
     val history: StateFlow<List<EpisodeWithPodcast>?> = repository.observeHistory().stateIn(this, null)
 
@@ -86,19 +127,43 @@ data class StatsUi(
     /** The first day anything was recorded, or null if nothing has been yet. */
     val firstDay: LocalDate?,
     val byPodcast: List<PodcastStats>,
-    /** The size of every download still on the phone, whenever it was downloaded. */
-    val onPhoneBytes: Long,
+    /** Every download still on the phone, whenever it was downloaded. */
+    val onPhone: List<DownloadedEpisode>,
 )
+
+/** A download on the phone, and where it is in what plays (the queue, or a binge), if it is. */
+data class DownloadedEpisode(val item: EpisodeWithPodcast, val bytes: Long, val queueIndex: Int?)
+
+/** Downloads on the phone, largest first. */
+private fun PodcastRepository.observeDownloadedEpisodes(): Flow<List<DownloadedEpisode>> {
+    // Measured once per file: the list re-emits on every write to the episodes table (a saved
+    // position every few seconds while playing).
+    val sizes = HashMap<String, Long>()
+    val files = observeDownloads()
+        .distinctUntilChanged { a, b ->
+            a.map { Triple(it.episode.id, it.episode.localPath, it.episode.removedFromQueueAt) } ==
+                b.map { Triple(it.episode.id, it.episode.localPath, it.episode.removedFromQueueAt) }
+        }
+        .map { list ->
+            withContext(Dispatchers.IO) {
+                list.map { item ->
+                    val path = item.episode.localPath!!
+                    item to sizes.getOrPut(path) { File(path).length() }
+                }
+            }
+        }
+    val queued = observePlayQueue().map { queue -> queue.items.map { it.episode.id } }.distinctUntilChanged()
+    return combine(files, queued) { list, ids ->
+        val index = ids.withIndex().associate { (i, id) -> id to i }
+        list.map { (item, bytes) -> DownloadedEpisode(item, bytes, index[item.episode.id]) }.sortedByDescending { it.bytes }
+    }
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class StatisticsViewModel(private val repository: PodcastRepository) : ViewModel() {
     private val choice = MutableStateFlow(StatsRange.MONTH to 0)
 
-    // The paths re-emit on every write to the episodes table (a saved position every few seconds
-    // while playing), so the files are only measured again when the list itself changes.
-    private val onPhoneBytes = repository.observeDownloadedFiles()
-        .distinctUntilChanged()
-        .map { paths -> withContext(Dispatchers.IO) { paths.sumOf { File(it).length() } } }
+    private val onPhone = repository.observeDownloadedEpisodes()
 
     val ui: StateFlow<StatsUi?> = choice
         .flatMapLatest { (range, offset) ->
@@ -107,9 +172,9 @@ class StatisticsViewModel(private val repository: PodcastRepository) : ViewModel
             combine(
                 repository.observeStats(period.from.toEpochDay(), period.to.toEpochDay()),
                 repository.observeFirstStatsDay(),
-                onPhoneBytes,
-            ) { byPodcast, firstDay, bytes ->
-                StatsUi(period, today, firstDay?.let(LocalDate::ofEpochDay), byPodcast, bytes)
+                onPhone,
+            ) { byPodcast, firstDay, downloads ->
+                StatsUi(period, today, firstDay?.let(LocalDate::ofEpochDay), byPodcast, downloads)
             }
         }
         .stateIn(this, null)

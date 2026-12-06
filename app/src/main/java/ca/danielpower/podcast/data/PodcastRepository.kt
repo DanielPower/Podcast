@@ -574,16 +574,46 @@ class PodcastRepository(
      * for a while; one still in progress is cancelled. If its podcast is catching up, the next
      * episode is queued, as dismissing counts as skipping.
      */
-    suspend fun dismiss(episodeId: Long) {
+    suspend fun dismiss(episodeId: Long) = leaveQueue(episodeId, undoable = true)
+
+    /** [dismiss], and with [undoable] remembers what it did so [restoreToQueue] can take it back. */
+    private suspend fun leaveQueue(episodeId: Long, undoable: Boolean) {
         val binge = podcasts.getBingeing()
         val inBinge = binge != null && episodes.get(episodeId)?.podcastId == binge.id
         // Skipping in a binge marks the episode played, so neither the binge nor catching up comes
         // back to it. Undo takes that back.
         if (inBinge) episodes.setPlayed(episodeId, true)
-        bingeSkip = episodeId.takeIf { inBinge }
+        if (undoable) bingeSkip = episodeId.takeIf { inBinge }
         val episode = removeFromQueue(episodeId) ?: return
-        lastCatchUpStep = catchUpAfter(episode)
+        val step = catchUpAfter(episode)
+        if (undoable) lastCatchUpStep = step
         if (inBinge) prefetchBinge()
+    }
+
+    /**
+     * Deletes downloaded episodes to free space. One still in the queue (or a binge) leaves it as if
+     * dismissed, so a podcast catching up moves on to its next episode; if it was playing, the
+     * player moves on too. Where each was left off and the history are kept, so downloading it
+     * again from its podcast's page carries on from there.
+     */
+    suspend fun deleteDownloads(ids: Collection<Long>) {
+        val queued = getPlayQueue().items.map { it.episode.id }.toSet()
+        for (id in ids) {
+            if (id in queued) leaveQueue(id, undoable = false)
+            val episode = episodes.get(id) ?: continue
+            if (episode.localPath == null) continue
+            episodes.setDownload(id, DownloadState.NONE, null)
+            withContext(Dispatchers.IO) { File(episode.localPath).delete() }
+        }
+    }
+
+    /** [deleteDownloads], carried on to the end even if the screen that asked is closed. */
+    fun deleteDownloadsInBackground(ids: Collection<Long>) = appScope.launch {
+        try {
+            deleteDownloads(ids)
+        } catch (e: Exception) {
+            Log.w(TAG, "Couldn't delete downloads", e)
+        }
     }
 
     /** An episode skipped in a binge by the last [dismiss], so undoing it can mark it unplayed again. */
@@ -657,7 +687,7 @@ class PodcastRepository(
 
     fun observeStats(fromDay: Long, toDay: Long) = stats.observeByPodcast(fromDay, toDay)
     fun observeFirstStatsDay() = stats.observeFirstDay()
-    fun observeDownloadedFiles() = episodes.observeLocalPaths()
+    fun observeDownloads() = episodes.observeDownloads()
 
     /** Called by the player every few seconds while it plays, and when it stops. */
     suspend fun recordListening(episodeId: Long, listenedMs: Long, silenceSavedMs: Long) {

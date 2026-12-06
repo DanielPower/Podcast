@@ -23,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -75,6 +76,7 @@ fun StatisticsScreen(
     onRange: (StatsRange) -> Unit,
     onPrevious: () -> Unit,
     onNext: () -> Unit,
+    onManageDownloads: () -> Unit,
 ) {
     var metric by rememberSaveable { mutableStateOf(StatsMetric.LISTENED) }
     Column(Modifier.fillMaxSize()) {
@@ -93,6 +95,10 @@ fun StatisticsScreen(
             }
             item { PeriodStepper(ui, onPrevious, onNext) }
             item { Tiles(ui, metric, onSelect = { metric = it }) }
+            // About now rather than the chosen period, so it sits apart from the tiles.
+            if (metric == StatsMetric.DOWNLOADED) {
+                item { OnPhoneCard(ui.onPhone, onManageDownloads) }
+            }
             item {
                 SectionLabel(
                     "By podcast",
@@ -181,7 +187,7 @@ private fun Tiles(ui: StatsUi, selected: StatsMetric, onSelect: (StatsMetric) ->
             },
         ),
         Triple(StatsMetric.FINISHED, finished.toString(), if (finishedFrom > 0) "from $finishedFrom ${if (finishedFrom == 1) "podcast" else "podcasts"}" else ""),
-        Triple(StatsMetric.DOWNLOADED, StatsMetric.DOWNLOADED.format(downloaded), "${formatBytes(ui.onPhoneBytes)} on the phone now"),
+        Triple(StatsMetric.DOWNLOADED, StatsMetric.DOWNLOADED.format(downloaded), "${formatBytes(ui.onPhone.sumOf { it.bytes })} on the phone now"),
     )
     Column(
         Modifier.padding(horizontal = SideMargin, vertical = 4.dp),
@@ -196,6 +202,43 @@ private fun Tiles(ui: StatsUi, selected: StatsMetric, onSelect: (StatsMetric) ->
         }
     }
 }
+
+/** What's downloaded on the phone now, and the way to the Downloads page to delete some. */
+@Composable
+private fun OnPhoneCard(onPhone: List<DownloadedEpisode>, onManage: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val outOfQueue = onPhone.count { it.queueIndex == null }
+    Row(
+        Modifier
+            .padding(start = SideMargin, end = SideMargin, top = 12.dp)
+            .fillMaxWidth()
+            .clip(PaperShape)
+            .background(MaterialTheme.podcastColors.raised)
+            .border(1.dp, colors.outlineVariant, PaperShape)
+            .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(Icons.Outlined.PhoneAndroid, contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(22.dp))
+        Column(Modifier.weight(1f)) {
+            Text("On the phone now", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+            Text(
+                listOfNotNull(
+                    formatBytes(onPhone.sumOf { it.bytes }),
+                    episodeCount(onPhone.size),
+                    "$outOfQueue out of the queue".takeIf { outOfQueue > 0 },
+                ).joinToString(" \u00b7 "),
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.onSurfaceVariant,
+            )
+        }
+        SecondaryButton(onClick = onManage, enabled = onPhone.isNotEmpty()) {
+            Text("Manage", fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+fun episodeCount(n: Int) = if (n == 1) "1 episode" else "$n episodes"
 
 @Composable
 private fun Tile(label: String, value: String, sub: String, selected: Boolean, onClick: () -> Unit, modifier: Modifier) {
