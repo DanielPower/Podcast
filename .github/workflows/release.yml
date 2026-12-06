@@ -3,6 +3,10 @@ name: Release
 on:
   push:
     branches: [main]
+    # Server-only changes don't need a new app release.
+    paths-ignore:
+      - server/**
+      - .github/workflows/server.yml
   # A PR that changes the release setup builds a release APK as a check, without publishing it.
   pull_request:
     paths:
