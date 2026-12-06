@@ -81,6 +81,8 @@ import ca.danielpower.podcast.ui.BingeGuard
 import ca.danielpower.podcast.ui.rememberBingeGuard
 import ca.danielpower.podcast.ui.EpisodeScreen
 import ca.danielpower.podcast.ui.EpisodeViewModel
+import ca.danielpower.podcast.ui.DownloadsScreen
+import ca.danielpower.podcast.ui.DownloadsViewModel
 import ca.danielpower.podcast.ui.HistoryScreen
 import ca.danielpower.podcast.ui.HistoryViewModel
 import ca.danielpower.podcast.ui.MiniPlayer
@@ -361,7 +363,34 @@ private fun App(
                 TabPage(chromeHeight) {
                     val vm: StatisticsViewModel = viewModel(factory = AppViewModelFactory)
                     val ui by vm.ui.collectAsStateWithLifecycle()
-                    StatisticsScreen(ui = ui, onRange = vm::setRange, onPrevious = vm::previous, onNext = vm::next)
+                    StatisticsScreen(
+                        ui = ui,
+                        onRange = vm::setRange,
+                        onPrevious = vm::previous,
+                        onNext = vm::next,
+                        onManageDownloads = { navController.navigate(DOWNLOADS_ROUTE) { launchSingleTop = true } },
+                    )
+                }
+            }
+            composable(DOWNLOADS_ROUTE) {
+                TabPage(chromeHeight) {
+                    val vm: DownloadsViewModel = viewModel(factory = AppViewModelFactory)
+                    val downloads by vm.downloads.collectAsStateWithLifecycle()
+                    DownloadsScreen(
+                        downloads = downloads,
+                        keepDays = appSettings.keepDays,
+                        playingId = playerState.episodeId,
+                        onOpen = openEpisode,
+                        onBack = { navController.popBackStack() },
+                        onDelete = { ids ->
+                            // Paused first, so the player moves on to the next episode without playing it.
+                            if (playerState.episodeId in ids) player?.pause()
+                            vm.delete(ids)
+                        },
+                        onDeleteLater = vm::deleteLater,
+                        onUndo = vm::undo,
+                        onCommit = vm::commit,
+                    )
                 }
             }
             composable(SETTINGS_ROUTE) {
@@ -539,17 +568,19 @@ private fun isPodcastRoute(route: String) = route.startsWith("podcast/") || rout
 
 private fun tabFor(route: String): Tab = when {
     isPodcastRoute(route) -> Tab.Podcasts
+    route == DOWNLOADS_ROUTE -> Tab.Statistics
     else -> Tab.entries.firstOrNull { it.route == route } ?: Tab.Queue
 }
 private const val SETTINGS_ROUTE = "settings"
 private const val HISTORY_ROUTE = "history"
+private const val DOWNLOADS_ROUTE = "downloads"
 private const val FADE_MS = 200
 private const val PAGE_MS = 300
 
 /** A page opened on top of a tab, as opposed to a tab itself. */
 private fun NavBackStackEntry.isPage(): Boolean =
     destination.route.let {
-        it == SETTINGS_ROUTE || it == HISTORY_ROUTE || it == EPISODE_ROUTE ||
+        it == SETTINGS_ROUTE || it == HISTORY_ROUTE || it == DOWNLOADS_ROUTE || it == EPISODE_ROUTE ||
             it?.let(::isPodcastRoute) == true
     }
 
