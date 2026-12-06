@@ -37,11 +37,6 @@ test('an episode with no chapters gets untitled filler around the ads', () => {
   ]);
 });
 
-test('no chapters and no ads gives one filler chapter', () => {
-  const out = mergeChapters([], [], min(5));
-  assert.deepEqual(out.map((c) => [c.startTime, c.endTime, c.title]), [[0, 300, '']]);
-});
-
 test('chapters titled like ads are marked even when nothing was detected', () => {
   const out = mergeChapters([
     { startMs: 0, title: 'Intro' },
@@ -100,4 +95,10 @@ test('chapters JSON parsing skips toc:false and keeps images and links', () => {
     { startMs: 0, endMs: undefined, title: 'Intro', img: 'https://x/i.jpg', url: undefined },
     { startMs: 20_000, endMs: 30_000, title: 'Link', img: undefined, url: 'https://x' },
   ]);
+});
+
+test('an episode with no chapters and no ads gets no chapters', () => {
+  assert.deepEqual(mergeChapters([], [], min(30)), []);
+  assert.deepEqual(mergeChapters([], [{ startMs: s(10), endMs: s(12), sponsor: null }], min(30)), []);
+  assert.equal(mergeChapters([{ startMs: 0, title: 'Main' }], [], min(30)).length, 1);
 });

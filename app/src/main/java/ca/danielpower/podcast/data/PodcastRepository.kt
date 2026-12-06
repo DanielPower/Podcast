@@ -463,6 +463,9 @@ class PodcastRepository(
     suspend fun loadServerChapters(episodeId: Long, path: String) {
         val chapters = sponsorServer.chapters(path)
             .distinctBy { it.startMs }
+            // Older server results cover a chapterless, ad-free episode with one untitled chapter: that's no chapters.
+            .takeUnless { list -> list.none { it.isAd || it.title.isNotBlank() } }
+            .orEmpty()
             .map { Chapter(episodeId, it.startMs, it.title, it.url, it.imageUrl, isAd = it.isAd) }
         episodes.replaceChapters(episodeId, chapters)
         episodes.setSponsorStatus(episodeId, SponsorStatus.READY, null)

@@ -169,6 +169,8 @@ export function mergeChapters(source: SourceChapter[], ads: AdSegment[], duratio
     }
   }
 
+  // A chapterless episode with no ads has no chapters, not one untitled chapter covering it all.
+  if (result.every((p) => !p.ad && p.title === '')) return [];
   return result.map((p) => {
     const out: OutputChapter = { startTime: p.startMs / 1000, endTime: p.endMs / 1000, title: p.title, source: p.source };
     if (p.img) out.img = p.img;
